@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.claude/settings.local.json
+*.log

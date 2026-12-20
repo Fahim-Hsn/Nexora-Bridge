@@ -1,0 +1,10 @@
+#!/bin/sh
+# Reject commit messages that carry AI attribution (docs/AGENT_PLAN.md, section 2a).
+# Only attribution lines are matched, so mentioning CLAUDE.md in a message is fine.
+pattern='^[[:space:]]*(co-authored-by:.*(claude|anthropic|copilot|openai|chatgpt|gemini)|claude-session:)|generated (with|by) .*(claude|copilot|chatgpt|gemini)|noreply@anthropic\.com'
+
+if grep -v '^#' "$1" | grep -E -i -n "$pattern" >&2; then
+    echo "commit-msg: remove the AI attribution line(s) above and commit again." >&2
+    exit 1
+fi
+exit 0

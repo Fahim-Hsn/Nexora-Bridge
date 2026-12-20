@@ -1,0 +1,107 @@
+//! Nexora Bridge wire protocol.
+//!
+//! `no_std` + `alloc` so the same code can later run on the ESP32-S3 / RP2040 dongle.
+//! See docs/ARCHITECTURE.md, section "Wire protocol".
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
+
+/// Protocol version, checked in the first handshake.
+pub const PROTO_VERSION: u16 = 1;
+
+/// Mouse buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// Messages exchanged between two peers.
+///
+/// v0.1 only needs `Motion`, `Button`, `Enter`, `Leave`. The rest will be filled in
+/// milestone by milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Msg {
+    // ---- Control stream (reliable, ordered) ----
+    /// Control moved to this peer; cursor enters at (x, y).
+    Enter {
+        x: i32,
+        y: i32,
+        mods: u16,
+        seq: u32,
+    },
+    /// Control left this peer.
+    Leave {
+        seq: u32,
+    },
+    /// Key press/release as a USB HID usage code.
+    Key {
+        hid: u16,
+        down: bool,
+        mods: u16,
+    },
+    Button {
+        btn: Button,
+        down: bool,
+    },
+    /// Release every held key and button.
+    ReleaseAll,
+    Ping {
+        t: u64,
+    },
+    Pong {
+        t: u64,
+    },
+
+    // ---- Datagram (unreliable) ----
+    /// Relative mouse movement.
+    Motion {
+        seq: u16,
+        dx: i16,
+        dy: i16,
+    },
+    /// Scroll in 1/120-notch units.
+    Scroll {
+        seq: u16,
+        dx: i16,
+        dy: i16,
+    },
+}
+
+/// Encode a message to bytes.
+pub fn encode(msg: &Msg) -> Result<Vec<u8>, postcard::Error> {
+    postcard::to_allocvec(msg)
+}
+
+/// Decode a message from bytes. Never panics on malformed input.
+pub fn decode(bytes: &[u8]) -> Result<Msg, postcard::Error> {
+    postcard::from_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_roundtrip_is_small() {
+        let m = Msg::Motion {
+            seq: 42,
+            dx: -3,
+            dy: 7,
+        };
+        let bytes = encode(&m).unwrap();
+        assert!(bytes.len() <= 9, "motion was {} bytes", bytes.len());
+        assert_eq!(decode(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn garbage_does_not_panic() {
+        let _ = decode(&[0xff, 0x00, 0x13, 0x37]);
+    }
+}

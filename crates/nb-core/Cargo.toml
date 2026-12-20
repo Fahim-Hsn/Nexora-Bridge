@@ -1,0 +1,25 @@
+[package]
+name = "nb-core"
+description = "The daemon: router, edge logic, session state machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nexora-bridge-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+crossbeam-channel.workspace = true
+nb-protocol.workspace = true
+nb-platform.workspace = true
+nb-net.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+nb-platform-win = { path = "../nb-platform-win" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nb-platform-mac = { path = "../nb-platform-mac" }
