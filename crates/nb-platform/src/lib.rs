@@ -1,0 +1,77 @@
+//! Platform traits. Each OS implements them in its own crate
+//! (`nb-platform-win`, `nb-platform-mac`). See docs/ARCHITECTURE.md, "Platform layer".
+
+use crossbeam_channel::Sender;
+pub use nb_protocol::Button;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    #[error("permission missing: {0}")]
+    PermissionMissing(&'static str),
+    #[error("OS call failed: {0}")]
+    Os(String),
+    #[error("not supported on this platform")]
+    Unsupported,
+}
+
+pub type Result<T> = std::result::Result<T, PlatformError>;
+
+/// A raw input event from the capture thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RawEvent {
+    /// Relative mouse delta (from Raw Input / event deltas).
+    MouseDelta {
+        dx: i32,
+        dy: i32,
+    },
+    /// Absolute cursor position in virtual-desktop coordinates.
+    MousePos {
+        x: i32,
+        y: i32,
+    },
+    Button {
+        btn: Button,
+        down: bool,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
+    /// USB HID usage code.
+    Key {
+        hid: u16,
+        down: bool,
+    },
+}
+
+pub trait InputCapture: Send {
+    /// Start the capture thread; events go to `tx`. The hook callback must never block.
+    fn start(&mut self, tx: Sender<RawEvent>) -> Result<()>;
+    /// `true` = swallow local events (remote mode).
+    fn set_grab(&self, grab: bool);
+    fn stop(&mut self);
+}
+
+pub trait InputInjector: Send {
+    fn key(&mut self, hid: u16, down: bool) -> Result<()>;
+    fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()>;
+    fn mouse_move_abs(&mut self, x: i32, y: i32) -> Result<()>;
+    fn button(&mut self, btn: Button, down: bool) -> Result<()>;
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Display {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    /// Physical pixels per logical point (2.0 on Retina).
+    pub scale_milli: u32,
+}
+
+pub trait ScreenInfo {
+    fn displays(&self) -> Vec<Display>;
+    fn cursor_pos(&self) -> (i32, i32);
+}

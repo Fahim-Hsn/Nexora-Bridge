@@ -1,0 +1,10 @@
+[package]
+name = "nb-protocol"
+description = "Wire protocol: message types and encoding (no_std-friendly)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true

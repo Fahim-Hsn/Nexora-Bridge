@@ -1,0 +1,13 @@
+[package]
+name = "nb-platform-win"
+description = "Windows implementation: LL hooks, Raw Input, SendInput"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-platform.workspace = true
+
+# v0.1: Claude Code adds the `windows` crate here with the needed features
+# (Win32_UI_WindowsAndMessaging, Win32_UI_Input, Win32_UI_Input_KeyboardAndMouse, ...).
+[target.'cfg(windows)'.dependencies]

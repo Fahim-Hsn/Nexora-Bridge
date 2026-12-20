@@ -1,0 +1,11 @@
+[package]
+name = "nb-platform"
+description = "OS-independent traits for input capture, injection, clipboard and screens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+nb-protocol.workspace = true
