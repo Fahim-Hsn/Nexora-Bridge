@@ -1,0 +1,12 @@
+[package]
+name = "latency-bench"
+description = "Measures the send -> inject -> reply round trip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+nb-net.workspace = true
+nb-protocol.workspace = true

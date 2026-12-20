@@ -1,0 +1,69 @@
+//! Picks the platform crate for this OS.
+
+use nb_platform::{Display, InputCapture, InputInjector, PlatformError, Result, ScreenInfo};
+
+pub const INJECT_HELP: &str = "cannot control this computer. On macOS, allow the app that \
+    runs the daemon (Terminal, VS Code...) in System Settings > Privacy & Security > \
+    Accessibility, then start it again";
+
+pub const CAPTURE_HELP: &str = "cannot capture input on this OS yet (v0.1: Windows only)";
+
+#[cfg(target_os = "macos")]
+pub fn injector() -> Result<Box<dyn InputInjector>> {
+    Ok(Box::new(nb_platform_mac::MacInjector::new()?))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn injector() -> Result<Box<dyn InputInjector>> {
+    Err(PlatformError::Unsupported)
+}
+
+// TODO(v0.1): WinCapture from nb-platform-win.
+pub fn capture() -> Result<Box<dyn InputCapture>> {
+    Err(PlatformError::Unsupported)
+}
+
+/// Screens of this machine.
+pub struct Screens;
+
+impl ScreenInfo for Screens {
+    #[cfg(target_os = "macos")]
+    fn displays(&self) -> Vec<Display> {
+        nb_platform_mac::MacScreens.displays()
+    }
+    #[cfg(target_os = "macos")]
+    fn cursor_pos(&self) -> (i32, i32) {
+        nb_platform_mac::MacScreens.cursor_pos()
+    }
+
+    // TODO(v0.1): WinScreens from nb-platform-win.
+    #[cfg(not(target_os = "macos"))]
+    fn displays(&self) -> Vec<Display> {
+        Vec::new()
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn cursor_pos(&self) -> (i32, i32) {
+        (0, 0)
+    }
+}
+
+/// For `--dry-run`: accepts everything, does nothing.
+pub struct NullInjector;
+
+impl InputInjector for NullInjector {
+    fn key(&mut self, _hid: u16, _down: bool) -> Result<()> {
+        Ok(())
+    }
+    fn mouse_move_rel(&mut self, _dx: i32, _dy: i32) -> Result<()> {
+        Ok(())
+    }
+    fn mouse_move_abs(&mut self, _x: i32, _y: i32) -> Result<()> {
+        Ok(())
+    }
+    fn button(&mut self, _btn: nb_platform::Button, _down: bool) -> Result<()> {
+        Ok(())
+    }
+    fn scroll(&mut self, _dx: i32, _dy: i32) -> Result<()> {
+        Ok(())
+    }
+}

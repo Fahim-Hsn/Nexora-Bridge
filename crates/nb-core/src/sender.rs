@@ -1,0 +1,131 @@
+//! The controlling side: capture → router → network.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+use nb_net::{Replies, UdpSender};
+use nb_platform::{InputCapture, RawEvent};
+use nb_protocol::Msg;
+
+use crate::router::{Action, ReturnReason, Router};
+use crate::{HEARTBEAT, PEER_TIMEOUT};
+
+/// Size of the capture → router channel.
+pub const CHANNEL_CAPACITY: usize = 1024;
+
+/// Route captured events to the peer until `stop` is set.
+pub fn run(
+    net: &mut UdpSender,
+    capture: &dyn InputCapture,
+    events: &Receiver<RawEvent>,
+    router: &mut Router,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let heartbeat = Heartbeat::spawn(net.replies(Duration::from_millis(250))?, start);
+    let mut next_ping = start;
+    let mut was_alive = false;
+
+    let result = loop {
+        let now = Instant::now();
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        if now >= next_ping {
+            let t = now.duration_since(start).as_micros() as u64;
+            // Errors mean "nobody is listening"; the missing pong says the same.
+            let _ = net.send(&Msg::Ping { t });
+            next_ping = now + HEARTBEAT;
+        }
+
+        let alive = heartbeat.is_alive(now);
+        if alive != was_alive {
+            was_alive = alive;
+            if alive {
+                tracing::info!(rtt_us = heartbeat.rtt_us(), "peer connected");
+            } else {
+                tracing::warn!(last_rtt_us = heartbeat.rtt_us(), "peer lost: no answer");
+            }
+            router.set_peer_alive(alive, &mut |a| perform(a, net, capture));
+        }
+
+        let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
+        match events.recv_deadline(wake) {
+            Ok(event) => router.event(event, Instant::now(), &mut |a| perform(a, net, capture)),
+            Err(RecvTimeoutError::Timeout) => {
+                router.tick(Instant::now(), &mut |a| perform(a, net, capture));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err(io::Error::other("input capture stopped"));
+            }
+        }
+    };
+    router.return_home(ReturnReason::Shutdown, &mut |a| perform(a, net, capture));
+    result
+}
+
+fn perform(action: Action, net: &mut UdpSender, capture: &dyn InputCapture) {
+    match action {
+        // Errors are left to the heartbeat, which returns control if the peer is gone.
+        Action::Send(msg) => drop(net.send(&msg)),
+        Action::Grab(grab) => capture.set_grab(grab),
+    }
+}
+
+/// Reads pongs on its own thread.
+struct Heartbeat {
+    shared: Arc<Shared>,
+    start: Instant,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Microseconds after `start` of the last pong, 0 = none yet.
+    last_pong: AtomicU64,
+    rtt: AtomicU64,
+    stop: AtomicBool,
+}
+
+impl Heartbeat {
+    fn spawn(replies: Replies, start: Instant) -> Self {
+        let shared = Arc::new(Shared::default());
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            while !s.stop.load(Ordering::Relaxed) {
+                let asked = Instant::now();
+                match replies.recv() {
+                    Some(Msg::Pong { t }) => {
+                        let now = start.elapsed().as_micros() as u64;
+                        s.rtt.store(now.saturating_sub(t), Ordering::Relaxed);
+                        s.last_pong.store(now.max(1), Ordering::Relaxed);
+                    }
+                    // "Port unreachable" returns at once; do not spin on it.
+                    None if asked.elapsed() < Duration::from_millis(1) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Self { shared, start }
+    }
+
+    fn is_alive(&self, now: Instant) -> bool {
+        let last = self.shared.last_pong.load(Ordering::Relaxed);
+        let now = now.duration_since(self.start).as_micros() as u64;
+        last != 0 && now.saturating_sub(last) < PEER_TIMEOUT.as_micros() as u64
+    }
+
+    fn rtt_us(&self) -> u64 {
+        self.shared.rtt.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
