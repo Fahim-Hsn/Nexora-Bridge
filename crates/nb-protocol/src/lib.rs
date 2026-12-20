@@ -29,7 +29,8 @@ pub enum Button {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
     // ---- Control stream (reliable, ordered) ----
-    /// Control moved to this peer; cursor enters at (x, y).
+    /// Control moved to this peer; cursor enters at (x, y), each normalized to
+    /// 0..=65535 across the receiver's entry display (see docs/DECISIONS.md).
     Enter {
         x: i32,
         y: i32,
@@ -79,6 +80,15 @@ pub fn encode(msg: &Msg) -> Result<Vec<u8>, postcard::Error> {
     postcard::to_allocvec(msg)
 }
 
+/// Upper bound on the encoded size of any v0.1 message.
+pub const MAX_MSG_LEN: usize = 32;
+
+/// Encode into a caller-provided buffer (no allocation, for the hot path).
+/// Returns the number of bytes written.
+pub fn encode_into(msg: &Msg, buf: &mut [u8]) -> Result<usize, postcard::Error> {
+    postcard::to_slice(msg, buf).map(|used| used.len())
+}
+
 /// Decode a message from bytes. Never panics on malformed input.
 pub fn decode(bytes: &[u8]) -> Result<Msg, postcard::Error> {
     postcard::from_bytes(bytes)
@@ -101,7 +111,38 @@ mod tests {
     }
 
     #[test]
-    fn garbage_does_not_panic() {
-        let _ = decode(&[0xff, 0x00, 0x13, 0x37]);
+    fn largest_messages_fit_the_buffer() {
+        let msgs = [
+            Msg::Enter {
+                x: i32::MIN,
+                y: i32::MIN,
+                mods: u16::MAX,
+                seq: u32::MAX,
+            },
+            Msg::Ping { t: u64::MAX },
+            Msg::Motion {
+                seq: u16::MAX,
+                dx: i16::MIN,
+                dy: i16::MIN,
+            },
+        ];
+        for m in msgs {
+            let mut buf = [0u8; MAX_MSG_LEN];
+            let n = encode_into(&m, &mut buf).unwrap();
+            assert_eq!(decode(&buf[..n]).unwrap(), m);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn decode_never_panics(bytes in proptest::collection::vec(0u8..=255, 0..64)) {
+            let _ = decode(&bytes);
+        }
+
+        #[test]
+        fn motion_roundtrips(seq: u16, dx: i16, dy: i16) {
+            let m = Msg::Motion { seq, dx, dy };
+            proptest::prop_assert_eq!(decode(&encode(&m).unwrap()).unwrap(), m);
+        }
     }
 }

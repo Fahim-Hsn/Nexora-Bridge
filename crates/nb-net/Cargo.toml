@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 nb-protocol.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
