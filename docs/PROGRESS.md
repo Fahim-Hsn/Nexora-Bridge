@@ -20,6 +20,7 @@ Current branch: feat/v0.1-mouse
 4. Open a text document with a word in the middle of the screen: `cargo run --release -p fake-sender -- --clicks 2`. Pass: the word is selected.
 5. In an empty area of the Finder desktop: `cargo run --release -p fake-sender -- --drag`. Pass: a selection rectangle follows the cursor and disappears at the end.
 6. `cargo run --release -p latency-bench`. Pass: it prints `PASS`.
+   - Result 2026-12-21: PASS with real injection on loopback: p50 0.191 ms, p95 0.277 ms, p99 0.468 ms, max 1.767 ms, 0 of 2000 lost. Steps 3-5 ran without errors in the log; what was seen on screen is not confirmed yet.
 7. Stop terminal A with Ctrl+C.
 
 ## Blocked
