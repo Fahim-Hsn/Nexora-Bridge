@@ -4,6 +4,7 @@ description = "OS-independent traits for input capture, injection, clipboard and
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true

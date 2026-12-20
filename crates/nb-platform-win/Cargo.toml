@@ -4,6 +4,7 @@ description = "Windows implementation: LL hooks, Raw Input, SendInput"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 nb-platform.workspace = true
