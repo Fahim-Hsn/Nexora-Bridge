@@ -33,6 +33,8 @@ pub enum RawEvent {
         btn: Button,
         down: bool,
     },
+    /// In 1/120 of a wheel notch. Positive `dy` turns the wheel away from the user (up),
+    /// positive `dx` scrolls to the right.
     Scroll {
         dx: i32,
         dy: i32,
@@ -57,6 +59,7 @@ pub trait InputInjector: Send {
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()>;
     fn mouse_move_abs(&mut self, x: i32, y: i32) -> Result<()>;
     fn button(&mut self, btn: Button, down: bool) -> Result<()>;
+    /// Units and signs as in [`RawEvent::Scroll`].
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()>;
 }
 

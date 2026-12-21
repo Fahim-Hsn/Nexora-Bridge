@@ -60,8 +60,8 @@ impl InputInjector for Fake {
     fn button(&mut self, btn: Button, down: bool) -> Result<()> {
         self.push(format!("{btn:?} {down}"))
     }
-    fn scroll(&mut self, _: i32, _: i32) -> Result<()> {
-        Err(PlatformError::Unsupported)
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        self.push(format!("scroll {dx} {dy}"))
     }
 }
 
@@ -123,6 +123,8 @@ fn switch_click_and_lose_the_peer() {
         tx.send(RawEvent::MouseDelta { dx: -7, dy: 9 }).unwrap();
         tx.send(RawEvent::Button { btn, down }).unwrap();
         wait_for("press", || fake.has("Left true"));
+        tx.send(RawEvent::Scroll { dx: 0, dy: -120 }).unwrap();
+        wait_for("scroll", || fake.has("scroll 0 -120"));
 
         // The listener goes away with the button held: it releases the button, and the
         // controlling side gets its mouse back.

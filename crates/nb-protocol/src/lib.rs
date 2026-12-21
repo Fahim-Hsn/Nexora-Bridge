@@ -67,7 +67,7 @@ pub enum Msg {
         dx: i16,
         dy: i16,
     },
-    /// Scroll in 1/120-notch units.
+    /// Scroll in 1/120-notch units: positive `dy` is up, positive `dx` is right.
     Scroll {
         seq: u16,
         dx: i16,
