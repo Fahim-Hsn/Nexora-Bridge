@@ -1,0 +1,345 @@
+//! Decides whether input stays local or goes to the peer. Pure logic: time comes in as
+//! an argument and effects go out as [`Action`]s, so it can be tested without an OS.
+
+use std::time::{Duration, Instant};
+
+use nb_platform::RawEvent;
+use nb_protocol::Msg;
+
+use crate::held::HeldButtons;
+use crate::layout::{LeftEdge, NORM_MAX};
+
+/// Motion is added up for this long and sent as one packet.
+const COALESCE: Duration = Duration::from_millis(2);
+
+// USB HID usage codes of the panic hotkeys: Ctrl+Alt+Home, and Ctrl+Alt+Esc for keyboards
+// without a Home key.
+const HID_LEFT_CTRL: u16 = 0xE0;
+const HID_LEFT_ALT: u16 = 0xE2;
+const HID_RIGHT_CTRL: u16 = 0xE4;
+const HID_RIGHT_ALT: u16 = 0xE6;
+const HID_HOME: u16 = 0x4A;
+const HID_ESCAPE: u16 = 0x29;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Send(Msg),
+    /// Start (`true`) or stop swallowing local input.
+    Grab(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnReason {
+    PanicHotkey,
+    PeerLost,
+    Shutdown,
+}
+
+/// Receives the router's actions, in order.
+pub type Out<'a> = &'a mut dyn FnMut(Action);
+
+pub struct Router {
+    edge: Option<LeftEdge>,
+    remote: bool,
+    peer_alive: bool,
+    cursor: Option<(i32, i32)>,
+    held: HeldButtons,
+    /// Held Ctrl and Alt keys (left, right).
+    ctrl: [bool; 2],
+    alt: [bool; 2],
+    /// Motion not sent yet.
+    pending: (i32, i32),
+    last_motion: Option<Instant>,
+    motion_seq: u16,
+    switch_seq: u32,
+}
+
+impl Router {
+    pub fn new(edge: Option<LeftEdge>) -> Self {
+        Self {
+            edge,
+            remote: false,
+            peer_alive: false,
+            cursor: None,
+            held: HeldButtons::default(),
+            ctrl: [false; 2],
+            alt: [false; 2],
+            pending: (0, 0),
+            last_motion: None,
+            motion_seq: 0,
+            switch_seq: 0,
+        }
+    }
+
+    /// Is the peer being controlled right now?
+    pub fn is_remote(&self) -> bool {
+        self.remote
+    }
+
+    /// Control never goes to a peer that does not answer, and comes back from one that
+    /// stops answering; otherwise the mouse would be grabbed with nowhere to go.
+    pub fn set_peer_alive(&mut self, alive: bool, out: Out) {
+        self.peer_alive = alive;
+        if !alive {
+            self.return_home(ReturnReason::PeerLost, out);
+        }
+    }
+
+    pub fn event(&mut self, event: RawEvent, now: Instant, out: Out) {
+        match event {
+            RawEvent::MousePos { x, y } => self.cursor = Some((x, y)),
+            RawEvent::MouseDelta { dx, dy } if self.remote => {
+                self.pending.0 = self.pending.0.saturating_add(dx);
+                self.pending.1 = self.pending.1.saturating_add(dy);
+                self.tick(now, out);
+            }
+            RawEvent::MouseDelta { dx, .. } => self.maybe_switch(dx, out),
+            RawEvent::Button { btn, down } => {
+                self.held.set(btn, down);
+                if self.remote {
+                    // First put the cursor where the user clicked.
+                    self.flush(now, out);
+                    out(Action::Send(Msg::Button { btn, down }));
+                }
+            }
+            RawEvent::Key { hid, down } => self.hotkey(hid, down, out),
+            RawEvent::Scroll { .. } => {} // v0.2
+        }
+    }
+
+    /// Send pending motion if it is due.
+    pub fn tick(&mut self, now: Instant, out: Out) {
+        // The first motion after a switch has nothing to wait for.
+        if self.last_motion.is_none_or(|t| now >= t + COALESCE) {
+            self.flush(now, out);
+        }
+    }
+
+    /// When [`Self::tick`] has to be called, if motion is waiting.
+    pub fn flush_at(&self) -> Option<Instant> {
+        if self.pending == (0, 0) {
+            return None;
+        }
+        self.last_motion.map(|t| t + COALESCE)
+    }
+
+    /// Take control back to this machine.
+    pub fn return_home(&mut self, reason: ReturnReason, out: Out) {
+        if !self.remote {
+            return;
+        }
+        self.remote = false;
+        self.pending = (0, 0);
+        // Wait for a fresh position, or the old one at the edge would switch right back.
+        self.cursor = None;
+        // Local input first: it must work even if sending fails.
+        out(Action::Grab(false));
+        out(Action::Send(Msg::ReleaseAll));
+        out(Action::Send(Msg::Leave {
+            seq: self.switch_seq,
+        }));
+        tracing::info!(?reason, "control returned to this machine");
+    }
+
+    fn maybe_switch(&mut self, dx: i32, out: Out) {
+        let (Some(edge), Some(cursor)) = (self.edge, self.cursor) else {
+            return;
+        };
+        // A held button means a drag is going on.
+        if dx >= 0 || !self.peer_alive || self.held.any() || !edge.touches(cursor) {
+            return;
+        }
+        self.remote = true;
+        self.pending = (0, 0);
+        self.last_motion = None;
+        self.switch_seq += 1;
+        out(Action::Grab(true));
+        out(Action::Send(Msg::Enter {
+            x: NORM_MAX,
+            y: edge.normalize_y(cursor.1),
+            mods: 0,
+            seq: self.switch_seq,
+        }));
+        tracing::info!(reason = "left edge", "control moved to the peer");
+    }
+
+    fn hotkey(&mut self, hid: u16, down: bool, out: Out) {
+        match hid {
+            HID_LEFT_CTRL => self.ctrl[0] = down,
+            HID_RIGHT_CTRL => self.ctrl[1] = down,
+            HID_LEFT_ALT => self.alt[0] = down,
+            HID_RIGHT_ALT => self.alt[1] = down,
+            HID_HOME | HID_ESCAPE if down && self.ctrl != [false; 2] && self.alt != [false; 2] => {
+                self.return_home(ReturnReason::PanicHotkey, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn flush(&mut self, now: Instant, out: Out) {
+        while self.pending != (0, 0) {
+            let dx = clamp_i16(self.pending.0);
+            let dy = clamp_i16(self.pending.1);
+            self.pending.0 -= i32::from(dx);
+            self.pending.1 -= i32::from(dy);
+            self.motion_seq = self.motion_seq.wrapping_add(1);
+            self.last_motion = Some(now);
+            out(Action::Send(Msg::Motion {
+                seq: self.motion_seq,
+                dx,
+                dy,
+            }));
+        }
+    }
+}
+
+fn clamp_i16(v: i32) -> i16 {
+    v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::tests::display;
+    use nb_protocol::Button;
+
+    struct Rig {
+        router: Router,
+        now: Instant,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mut router = Router::new(LeftEdge::of(&[display(0, 0, 1920, 1080)]));
+            router.set_peer_alive(true, &mut |_| {});
+            Self {
+                router,
+                now: Instant::now(),
+            }
+        }
+
+        fn remote() -> Self {
+            let mut r = Self::new();
+            r.send(RawEvent::MousePos { x: 0, y: 0 });
+            r.delta(-1, 0);
+            assert!(r.router.is_remote());
+            r
+        }
+
+        fn send(&mut self, e: RawEvent) -> Vec<Action> {
+            let mut v = Vec::new();
+            self.router.event(e, self.now, &mut |a| v.push(a));
+            v
+        }
+
+        fn delta(&mut self, dx: i32, dy: i32) -> Vec<Action> {
+            self.send(RawEvent::MouseDelta { dx, dy })
+        }
+
+        fn key(&mut self, hid: u16, down: bool) -> Vec<Action> {
+            self.send(RawEvent::Key { hid, down })
+        }
+    }
+
+    fn motion(seq: u16, dx: i16, dy: i16) -> Action {
+        Action::Send(Msg::Motion { seq, dx, dy })
+    }
+
+    fn home_actions() -> Vec<Action> {
+        vec![
+            Action::Grab(false),
+            Action::Send(Msg::ReleaseAll),
+            Action::Send(Msg::Leave { seq: 1 }),
+        ]
+    }
+
+    #[test]
+    fn switches_when_pushed_against_the_left_edge() {
+        let mut r = Rig::new();
+        r.send(RawEvent::MousePos { x: 500, y: 1079 });
+        assert_eq!(r.delta(-5, 0), []);
+        r.send(RawEvent::MousePos { x: 0, y: 1079 });
+        assert_eq!(r.delta(0, 5), []);
+        assert_eq!(r.delta(5, 0), []);
+        assert_eq!(
+            r.delta(-1, 0),
+            [
+                Action::Grab(true),
+                Action::Send(Msg::Enter {
+                    x: NORM_MAX,
+                    y: NORM_MAX,
+                    mods: 0,
+                    seq: 1
+                })
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_switch_during_a_drag_or_to_a_silent_peer() {
+        let mut r = Rig::new();
+        r.send(RawEvent::MousePos { x: 0, y: 10 });
+        let btn = Button::Left;
+        r.send(RawEvent::Button { btn, down: true });
+        assert_eq!(r.delta(-5, 0), []);
+        r.send(RawEvent::Button { btn, down: false });
+        r.router.set_peer_alive(false, &mut |_| {});
+        assert_eq!(r.delta(-5, 0), []);
+        assert!(!r.router.is_remote());
+    }
+
+    #[test]
+    fn motion_is_coalesced() {
+        let mut r = Rig::remote();
+        assert_eq!(r.delta(1, 2), [motion(1, 1, 2)]);
+        r.now += Duration::from_millis(1);
+        assert_eq!(r.delta(3, 0), []);
+        assert_eq!(r.router.flush_at(), Some(r.now + Duration::from_millis(1)));
+        r.now += Duration::from_millis(1);
+        assert_eq!(r.delta(4, -1), [motion(2, 7, -1)]);
+        assert_eq!(r.router.flush_at(), None);
+    }
+
+    #[test]
+    fn motion_is_flushed_before_a_button() {
+        let mut r = Rig::remote();
+        r.delta(1, 1);
+        r.delta(5, 5);
+        let (btn, down) = (Button::Left, true);
+        assert_eq!(
+            r.send(RawEvent::Button { btn, down }),
+            [motion(2, 5, 5), Action::Send(Msg::Button { btn, down })]
+        );
+    }
+
+    #[test]
+    fn huge_motion_is_split_without_loss() {
+        let mut r = Rig::remote();
+        assert_eq!(
+            r.delta(40_000, 0),
+            [motion(1, 32_767, 0), motion(2, 7_233, 0)]
+        );
+    }
+
+    #[test]
+    fn panic_hotkey_returns_control_once() {
+        for (ctrl, alt, key) in [(0xE0, 0xE2, HID_HOME), (0xE4, 0xE6, HID_ESCAPE)] {
+            let mut r = Rig::remote();
+            r.key(ctrl, true);
+            assert_eq!(r.key(key, true), []);
+            r.key(alt, true);
+            assert_eq!(r.key(key, true), home_actions());
+            assert_eq!(r.key(key, true), []);
+            // The remembered edge position is stale, so this must not switch.
+            assert_eq!(r.delta(-5, 0), []);
+        }
+    }
+
+    #[test]
+    fn losing_the_peer_returns_control() {
+        let mut r = Rig::remote();
+        let mut v = Vec::new();
+        r.router.set_peer_alive(false, &mut |a| v.push(a));
+        assert_eq!(v, home_actions());
+    }
+}

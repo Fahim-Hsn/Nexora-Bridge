@@ -1,3 +1,21 @@
 //! macOS platform layer. Compiles to an empty crate on other OSes.
-//! TODO(v0.1): CGEventPost injection (mouse move, buttons, click state for double-click).
 #![cfg(target_os = "macos")]
+
+mod clicks;
+mod injector;
+mod screens;
+
+pub use injector::MacInjector;
+pub use screens::MacScreens;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
+
+/// Has the user allowed this process (or the terminal that runs it) to control the
+/// computer? Without it macOS silently ignores injected events.
+pub fn accessibility_granted() -> bool {
+    // SAFETY: takes no arguments, has no preconditions and only reads process state.
+    unsafe { AXIsProcessTrusted() != 0 }
+}

@@ -4,7 +4,11 @@ description = "Wire protocol: message types and encoding (no_std-friendly)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true
 postcard.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

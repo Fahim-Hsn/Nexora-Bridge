@@ -1,0 +1,263 @@
+//! The controlled side: turns messages into injected input.
+
+use std::io;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use nb_net::{Incoming, UdpReceiver};
+use nb_platform::{InputInjector, ScreenInfo};
+use nb_protocol::Msg;
+
+use crate::held::HeldButtons;
+use crate::layout::entry_point;
+use crate::PEER_TIMEOUT;
+
+/// Socket timeout for [`serve`]: how often it looks at `stop` and the heartbeat.
+pub const POLL: Duration = Duration::from_millis(250);
+
+pub struct Receiver<I, S> {
+    injector: I,
+    screens: S,
+    held: HeldButtons,
+    last_heard: Option<Instant>,
+    inject_failed: bool,
+}
+
+impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
+    /// `held` is shared so that a panic hook can release the buttons too.
+    pub fn new(injector: I, screens: S, held: HeldButtons) -> Self {
+        Self {
+            injector,
+            screens,
+            held,
+            last_heard: None,
+            inject_failed: false,
+        }
+    }
+
+    pub fn handle(&mut self, msg: &Msg, new_session: bool, now: Instant) {
+        if new_session {
+            self.release_all("sender started");
+        }
+        if self.last_heard.replace(now).is_none() {
+            tracing::info!("peer connected");
+        }
+        let result = match *msg {
+            Msg::Motion { dx, dy, .. } => self.injector.mouse_move_rel(dx.into(), dy.into()),
+            // Repeated presses or releases are ignored.
+            Msg::Button { btn, down } if self.held.set(btn, down) => {
+                self.injector.button(btn, down)
+            }
+            Msg::Enter { x, y, .. } => {
+                self.release_all("control entered");
+                tracing::info!("control entered this machine");
+                match entry_point(&self.screens.displays(), x, y) {
+                    Some((x, y)) => self.injector.mouse_move_abs(x, y),
+                    None => Ok(()),
+                }
+            }
+            Msg::Leave { .. } => {
+                self.release_all("control left");
+                tracing::info!("control left this machine");
+                Ok(())
+            }
+            Msg::ReleaseAll => {
+                self.release_all("requested by the peer");
+                Ok(())
+            }
+            _ => Ok(()), // Key, Scroll: v0.2
+        };
+        if let Err(error) = result {
+            // Once is enough; this can happen hundreds of times per second.
+            if !self.inject_failed {
+                tracing::error!(%error, "could not inject input");
+            }
+            self.inject_failed = true;
+        }
+    }
+
+    /// Release everything if the peer has gone silent.
+    pub fn check_timeout(&mut self, now: Instant) {
+        if let Some(t) = self.last_heard {
+            let silent = now.duration_since(t);
+            if silent > PEER_TIMEOUT {
+                self.last_heard = None;
+                tracing::warn!(silent_ms = silent.as_millis() as u64, "peer lost");
+                self.release_all("peer lost");
+            }
+        }
+    }
+
+    pub fn release_all(&mut self, reason: &str) {
+        let count = self.held.release_all(&mut self.injector);
+        if count > 0 {
+            tracing::info!(count, reason, "released held buttons");
+        }
+    }
+}
+
+/// Receive and inject until `stop` is set. Injecting on the receiving thread avoids a
+/// thread switch per event.
+pub fn serve<I: InputInjector, S: ScreenInfo>(
+    net: &mut UdpReceiver,
+    receiver: &mut Receiver<I, S>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut last_rejected: Option<IpAddr> = None;
+    let mut version_logged = false;
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        match net.recv() {
+            Ok(Incoming::Msg {
+                msg,
+                from,
+                new_session,
+            }) => {
+                receiver.handle(&msg, new_session, Instant::now());
+                if let Msg::Ping { t } = msg {
+                    // A lost pong looks like a lost packet; the sender copes with that.
+                    let _ = net.reply(from, &Msg::Pong { t });
+                }
+            }
+            Ok(Incoming::Nothing) => {}
+            Ok(Incoming::Rejected(ip)) => {
+                if last_rejected.replace(ip) != Some(ip) {
+                    tracing::warn!(%ip, "ignoring packets from an address that is not allowed");
+                }
+            }
+            Ok(Incoming::WrongVersion(theirs)) => {
+                if !version_logged {
+                    let ours = nb_protocol::PROTO_VERSION;
+                    tracing::error!(theirs, ours, "protocol version mismatch: update both sides");
+                }
+                version_logged = true;
+            }
+            Err(e) => break Err(e),
+        }
+        receiver.check_timeout(Instant::now());
+    };
+    receiver.release_all("shutting down");
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{tests::display, NORM_MAX};
+    use nb_platform::{Button, Display, Result};
+
+    #[derive(Debug, PartialEq)]
+    enum Did {
+        Rel(i32, i32),
+        Abs(i32, i32),
+        Button(Button, bool),
+    }
+
+    #[derive(Default)]
+    struct Recorder(Vec<Did>);
+
+    impl InputInjector for Recorder {
+        fn key(&mut self, _: u16, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
+            self.0.push(Did::Rel(dx, dy));
+            Ok(())
+        }
+        fn mouse_move_abs(&mut self, x: i32, y: i32) -> Result<()> {
+            self.0.push(Did::Abs(x, y));
+            Ok(())
+        }
+        fn button(&mut self, btn: Button, down: bool) -> Result<()> {
+            self.0.push(Did::Button(btn, down));
+            Ok(())
+        }
+        fn scroll(&mut self, _: i32, _: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Screens;
+
+    impl ScreenInfo for Screens {
+        fn displays(&self) -> Vec<Display> {
+            vec![display(0, 0, 1440, 900)]
+        }
+        fn cursor_pos(&self) -> (i32, i32) {
+            (0, 0)
+        }
+    }
+
+    fn receiver() -> Receiver<Recorder, Screens> {
+        Receiver::new(Recorder::default(), Screens, HeldButtons::default())
+    }
+
+    fn press(btn: Button) -> Msg {
+        Msg::Button { btn, down: true }
+    }
+
+    #[test]
+    fn enter_move_click() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let btn = Button::Left;
+        for msg in [
+            Msg::Enter {
+                x: NORM_MAX,
+                y: 0,
+                mods: 0,
+                seq: 1,
+            },
+            Msg::Motion {
+                seq: 1,
+                dx: -3,
+                dy: 4,
+            },
+            press(btn),
+            press(btn),
+            Msg::Button { btn, down: false },
+            Msg::Button { btn, down: false },
+        ] {
+            r.handle(&msg, false, now);
+        }
+        assert_eq!(
+            r.injector.0,
+            [
+                Did::Abs(1439, 0),
+                Did::Rel(-3, 4),
+                Did::Button(btn, true),
+                Did::Button(btn, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn held_buttons_are_released_whenever_control_ends() {
+        let now = Instant::now();
+        type End = fn(&mut Receiver<Recorder, Screens>, Instant);
+        let ends: [End; 4] = [
+            |r, t| r.handle(&Msg::Leave { seq: 1 }, false, t),
+            |r, t| r.handle(&Msg::ReleaseAll, false, t),
+            |r, t| r.handle(&Msg::Ping { t: 0 }, true, t),
+            |r, t| r.check_timeout(t + PEER_TIMEOUT + Duration::from_millis(1)),
+        ];
+        for (i, end) in ends.into_iter().enumerate() {
+            let mut r = receiver();
+            r.handle(&press(Button::Left), false, now);
+            r.handle(&press(Button::Forward), false, now);
+            r.check_timeout(now + PEER_TIMEOUT);
+            assert_eq!(r.injector.0.len(), 2);
+            end(&mut r, now);
+            assert_eq!(
+                r.injector.0[2..],
+                [
+                    Did::Button(Button::Left, false),
+                    Did::Button(Button::Forward, false)
+                ],
+                "end {i}"
+            );
+        }
+    }
+}

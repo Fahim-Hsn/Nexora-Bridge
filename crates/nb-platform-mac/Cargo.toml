@@ -4,9 +4,8 @@ description = "macOS implementation: CGEventTap, CGEventPost"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
-[dependencies]
-nb-platform.workspace = true
-
-# v0.1: Claude Code adds core-graphics / core-foundation here.
 [target.'cfg(target_os = "macos")'.dependencies]
+nb-platform.workspace = true
+core-graphics.workspace = true
