@@ -5,27 +5,29 @@ Current branch: feat/v0.1-mouse
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
 - [x] [any] nb-net: plain UDP sender/receiver for Msg, port 47200, peer IP from CLI — `crates/nb-net`; control messages sent twice + filtered
-- [x] [any] nb-core: --listen and --peer modes, router with left-edge switch + Ctrl+Alt+Home panic, motion coalescing — `crates/nb-core`; loopback end-to-end test with a fake platform; capture is still a stub in `platform.rs`
+- [x] [any] nb-core: --listen and --peer modes, router with left-edge switch + Ctrl+Alt+Home panic, motion coalescing — `crates/nb-core`; loopback end-to-end test with a fake platform
 - [x] [any] tools/fake-sender: circle motion + click to localhost — also `--clicks <n>` and `--drag`
 - [x] [any] tools/latency-bench: p50/p99 round-trip — dry-run on loopback (debug build): p50 0.16 ms, p99 0.52 ms, 0 of 2000 lost
-- [ ] [win] nb-platform-win: InputCapture (WH_MOUSE_LL + Raw Input), grab, cursor centring, ignore injected, DPI aware
+- [x] [win] nb-platform-win: InputCapture (WH_MOUSE_LL + Raw Input), grab, cursor centring, ignore injected, DPI aware — `crates/nb-platform-win`; no `ClipCursor`, see DECISIONS; `--dry-run` prints captured input; release daemon uses 9 MB RAM
 - [x] 🧑 Mac cursor moves/clicks from fake-sender — confirmed by Fahim 2026-12-21 (circle, double-click, drag); loopback latency with real injection p99 0.468 ms
 - [ ] 🧑 Windows → Mac works, panic hotkey returns, latency p99 < 10 ms
 
 ## Waiting for Fahim
-Nothing on the Mac. Open a session on Windows (see Next session).
+Last gate of v0.1. Both machines on the same LAN (wired or 5 GHz), `git pull` on both.
+1. Windows alone: `cargo run --release -p nb-core -- --dry-run`, then move, click and press Ctrl+Alt+Home. Pass: moves, buttons and hotkey events are printed. Ctrl+C stops.
+2. Mac: `cargo run --release -p nb-core -- --listen --allow <windows-ip>` (allow incoming connections if macOS asks).
+3. Windows: `cargo run --release -p latency-bench -- --peer <mac-ip>`. Pass: p99 < 10 ms.
+4. Windows: `cargo run --release -p nb-core -- --peer <mac-ip>`, wait for "peer connected", push the cursor against the left edge. Pass: it appears at the right edge of the Mac; moving, click, double-click, right-click and drag feel natural, and Windows does not react.
+5. Press Ctrl+Alt+Home. Pass: the mouse is back on Windows at once.
+6. While on the Mac, stop the Mac daemon with Ctrl+C. Pass: the mouse is back on Windows within about 2 s.
+Not in v0.1: the way back over the edge, the wheel (it does nothing while the mouse is on the Mac) and the keyboard (it stays on Windows).
 
 ## Blocked
-## Next session (Windows)
-Task: `[win] nb-platform-win: InputCapture`. Everything else of v0.1 is ready.
-- Implement `InputCapture` and `ScreenInfo` in `nb-platform-win`, then replace the two `TODO(v0.1)` stubs in `crates/nb-core/src/platform.rs`.
-- The router needs `MousePos` (hook), `MouseDelta` (Raw Input), `Button`, and `Key` as HID codes for Ctrl (E0/E4), Alt (E2/E6) and Home (4A). The plan lists only `WH_MOUSE_LL`, so the panic hotkey also needs a `WH_KEYBOARD_LL` hook that forwards just those keys.
-- Send `MousePos` before the `MouseDelta` of the same movement where possible: the switch needs both. Send deltas in remote mode too, while the hook swallows the events.
-- Hook callbacks must use `try_send`. If the channel is full, drop motion but never a button (keep it and retry from the message loop).
-- `set_grab` is called from the router thread: use an atomic, and do ClipCursor/SetCursorPos on the capture thread. Ungrab must also happen on `stop` and on panic.
-- Windows timers are coarse (up to 15 ms), which delays the trailing motion packet: call `timeBeginPeriod(1)` while running.
-- Set PerMonitorV2 before `displays()` is called.
-- Two-machine test: Mac `cargo run --release -p nb-core -- --listen --allow <windows-ip>`, Windows `cargo run --release -p nb-core -- --peer <mac-ip>`; latency from Windows with the daemon stopped: `cargo run --release -p latency-bench -- --peer <mac-ip>`.
+## Next session (Windows|macOS)
+Record the result above. If it passed, Fahim merges the PR `v0.1: one-way mouse`; then start v0.2 on `feat/v0.2-keyboard`.
+
 ## Notes
 - `docs/ARCHITECTURE.md` was missing from the folder; restored unchanged from the starter zip.
 - `.githooks/commit-msg` was missing; written from the rule in AGENT_PLAN.md section 2a.
+- Fahim's Windows PC has the MSYS2 Rust (`x86_64-pc-windows-gnu`), whose `dlltool` fails on paths with spaces. Before any cargo command there, in PowerShell: `$env:CARGO_TARGET_DIR = (New-Object -ComObject Scripting.FileSystemObject).GetFolder("$PWD\target").ShortPath` (create `target` first if it is missing). CI uses MSVC and is not affected.
+- Real grab check on Windows, moves the cursor: `cargo test -p nb-platform-win -- --ignored`.
