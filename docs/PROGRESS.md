@@ -18,7 +18,7 @@ Last gate of v0.1. Both machines on the same LAN (wired or 5 GHz), `git pull` on
 2. Mac: `cargo run --release -p nb-core -- --listen --allow <windows-ip>` (allow incoming connections if macOS asks).
 3. Windows: `cargo run --release -p latency-bench -- --peer <mac-ip>`. Pass: p99 < 10 ms.
 4. Windows: `cargo run --release -p nb-core -- --peer <mac-ip>`, wait for "peer connected", push the cursor against the left edge. Pass: it appears at the right edge of the Mac; moving, click, double-click, right-click and drag feel natural, and Windows does not react.
-5. Press Ctrl+Alt+Home. Pass: the mouse is back on Windows at once.
+5. Press Ctrl+Alt+Esc (or Ctrl+Alt+Home). Pass: the mouse is back on Windows at once.
 6. While on the Mac, stop the Mac daemon with Ctrl+C. Pass: the mouse is back on Windows within about 2 s.
 Not in v0.1: the way back over the edge, the wheel (it does nothing while the mouse is on the Mac) and the keyboard (it stays on Windows).
 
@@ -32,3 +32,4 @@ Record the result above. If it passed, Fahim merges the PR `v0.1: one-way mouse`
 - `.githooks/commit-msg` was missing; written from the rule in AGENT_PLAN.md section 2a.
 - Fahim's Windows PC has the MSYS2 Rust (`x86_64-pc-windows-gnu`), whose `dlltool` fails on paths with spaces. Before any cargo command there, in PowerShell: `$env:CARGO_TARGET_DIR = (New-Object -ComObject Scripting.FileSystemObject).GetFolder("$PWD\target").ShortPath` (create `target` first if it is missing). CI uses MSVC and is not affected.
 - Real grab check on Windows, moves the cursor: `cargo test -p nb-platform-win -- --ignored`.
+- 2026-12-21, real mouse, Windows (wired) to the real Mac: switching at the left edge works and Fahim reports that it works on the Mac; stopping the Mac daemon gave the mouse back (log: `PeerLost`). Still open: the panic hotkey (Fahim's keyboard has no Home key, so Ctrl+Alt+Esc was added), details on clicks, drag and speed, and latency: four latency-bench runs gave a round-trip p99 of 14.1, 11.4, 10.4 and 8.5 ms (p50 2.4 ms, no loss). Plain ping to the Mac is similar (p99 6.7 to 12.4 ms), so the delay is in the network.

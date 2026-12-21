@@ -8,7 +8,7 @@ Usage:
       Be controlled. Accepts input from <ip> only (default: this computer).
       --dry-run receives input without injecting it.
   nexora-bridge-daemon --peer <ip> [--port <n>]
-      Control the computer at <ip>. Ctrl+Alt+Home returns control.
+      Control the computer at <ip>. Ctrl+Alt+Home or Ctrl+Alt+Esc returns control.
   nexora-bridge-daemon --dry-run
       Show what is captured on this computer without sending it. Keys are only counted.
 
