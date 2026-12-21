@@ -217,9 +217,19 @@ mod tests {
             i.mouse_move_rel(1, -1).unwrap();
         }
         let after = WinScreens.cursor_pos();
+        // The way back over the edge needs the position right after each push.
+        let left = WinScreens.displays().iter().map(|d| d.x).min().unwrap();
+        i.mouse_move_abs(left + 5, 233).unwrap();
+        let mut at_edge = Vec::new();
+        for _ in 0..20 {
+            i.mouse_move_rel(-7, 0).unwrap();
+            at_edge.push(WinScreens.cursor_pos());
+        }
         i.mouse_move_abs(before.0, before.1).unwrap();
         assert_eq!(got, [true; 3]);
         assert_eq!(after, (877, 233));
+        // Barrier and Synergy swallow every movement to the edge.
+        assert_eq!(at_edge, [(left, 233); 20], "does another program block it?");
         assert_eq!(WinScreens.cursor_pos(), before);
     }
 }

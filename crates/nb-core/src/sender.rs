@@ -12,19 +12,19 @@ use nb_protocol::Msg;
 
 use crate::layout::NORM_MAX;
 use crate::router::{Action, ReturnReason, Router};
-use crate::{HEARTBEAT, PEER_TIMEOUT};
+use crate::{Link, HEARTBEAT, PEER_TIMEOUT};
 
 /// Size of the capture → router channel.
 pub const CHANNEL_CAPACITY: usize = 1024;
 
-/// Route captured events to the peer until `stop` is set. `controlled` tells whether the peer
-/// controls this machine right now, see `Receiver::controlled`.
+/// Route captured events to the peer until `stop` is set. `link` is the one of the
+/// receiver in the same daemon, see `Receiver::link`.
 pub fn run(
     net: &mut UdpSender,
     capture: &dyn InputCapture,
     events: &Receiver<RawEvent>,
     router: &mut Router,
-    controlled: &AtomicBool,
+    link: &Link,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let start = Instant::now();
@@ -52,48 +52,51 @@ pub fn run(
             } else {
                 tracing::warn!(last_rtt_us = heartbeat.rtt_us(), "peer lost: no answer");
             }
-            router.set_peer_alive(alive, &mut |a| perform(a, net, capture));
+            router.set_peer_alive(alive, &mut |a| perform(a, net, capture, link));
         }
 
         if let Some((y, seq)) = heartbeat.take_peer_edge() {
-            router.peer_edge(y, seq, &mut |a| perform(a, net, capture));
+            router.peer_edge(y, seq, &mut |a| perform(a, net, capture, link));
         }
 
         if heartbeat.take_peer_restarted() {
             router.return_home(ReturnReason::PeerRestarted, &mut |a| {
-                perform(a, net, capture);
+                perform(a, net, capture, link);
             });
         }
-        router.set_controlled(controlled.load(Ordering::SeqCst), &mut |a| {
-            perform(a, net, capture);
+        router.set_controlled(link.controlled.load(Ordering::SeqCst), &mut |a| {
+            perform(a, net, capture, link);
         });
 
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
         match events.recv_deadline(wake) {
             Ok(event) => {
-                let out = &mut |a| perform(a, net, capture);
+                let out = &mut |a| perform(a, net, capture, link);
                 // May have changed during the wait.
-                router.set_controlled(controlled.load(Ordering::SeqCst), out);
+                router.set_controlled(link.controlled.load(Ordering::SeqCst), out);
                 router.event(event, Instant::now(), out);
             }
             Err(RecvTimeoutError::Timeout) => {
-                router.tick(Instant::now(), &mut |a| perform(a, net, capture));
+                router.tick(Instant::now(), &mut |a| perform(a, net, capture, link));
             }
             Err(RecvTimeoutError::Disconnected) => {
                 break Err(io::Error::other("input capture stopped"));
             }
         }
     };
-    router.return_home(ReturnReason::Shutdown, &mut |a| perform(a, net, capture));
+    router.return_home(ReturnReason::Shutdown, &mut |a| {
+        perform(a, net, capture, link)
+    });
     result
 }
 
-fn perform(action: Action, net: &mut UdpSender, capture: &dyn InputCapture) {
+fn perform(action: Action, net: &mut UdpSender, capture: &dyn InputCapture, link: &Link) {
     match action {
         // Errors are left to the heartbeat, which returns control if the peer is gone.
         Action::Send(msg) => drop(net.send(&msg)),
         Action::Grab(grab) => capture.set_grab(grab),
         Action::MoveCursor(x, y) => capture.move_cursor(x, y),
+        Action::HandBack => link.hand_back.store(true, Ordering::SeqCst),
     }
 }
 

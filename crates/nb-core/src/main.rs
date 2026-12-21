@@ -15,7 +15,7 @@ use nb_core::held::Held;
 use nb_core::layout::{Edge, PEER_SIDE};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
-use nb_core::sender;
+use nb_core::{sender, Link};
 use nb_net::{UdpReceiver, UdpSender};
 use nb_platform::{InputInjector, ScreenInfo};
 
@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
             let (mut net, mut receiver) = listen(allow, &config, dry_run)?;
             serve(&mut net, &mut receiver, &stop)?;
         }
-        Mode::Peer(ip) => control(ip, config, &AtomicBool::new(false), &stop)?,
+        Mode::Peer(ip) => control(ip, config, &Link::default(), &stop)?,
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     tracing::info!("stopped");
@@ -68,7 +68,7 @@ type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
 /// capturing.
 fn link(ip: IpAddr, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
     let (mut net, mut receiver) = listen(ip, &config, false)?;
-    let controlled = receiver.controlled();
+    let link = receiver.link();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
             let result = serve(&mut net, &mut receiver, stop);
@@ -76,7 +76,7 @@ fn link(ip: IpAddr, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
             stop.store(true, Ordering::Relaxed);
             result
         });
-        let result = control(ip, config, &controlled, stop);
+        let result = control(ip, config, &link, stop);
         stop.store(true, Ordering::Relaxed);
         served.join().expect("receiver thread panicked")?;
         result
@@ -115,12 +115,7 @@ fn listen(
     ))
 }
 
-fn control(
-    ip: IpAddr,
-    config: Config,
-    controlled: &AtomicBool,
-    stop: &AtomicBool,
-) -> anyhow::Result<()> {
+fn control(ip: IpAddr, config: Config, link: &Link, stop: &AtomicBool) -> anyhow::Result<()> {
     let peer = SocketAddr::from((ip, config.port));
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
     let mut net = UdpSender::connect(peer)?;
@@ -129,7 +124,7 @@ fn control(
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
     tracing::info!(%peer, "controlling: push the cursor against the edge to switch");
-    let result = sender::run(&mut net, &*capture, &rx, &mut router, controlled, stop);
+    let result = sender::run(&mut net, &*capture, &rx, &mut router, link, stop);
     capture.set_grab(false);
     capture.stop();
     Ok(result?)
