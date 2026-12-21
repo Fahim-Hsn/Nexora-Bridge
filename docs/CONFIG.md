@@ -26,7 +26,7 @@ RightCtrl = "RightCmd"
 RightCmd = "RightCtrl"
 ```
 
-`return_hotkeys` belongs on the computer whose keyboard you use, `remap` on the one that is controlled.
+`return_hotkeys` applies to the keyboard of the computer with the file: it returns control to that computer, or ends the visit if that computer is being controlled. `remap` belongs on the computer that is controlled.
 
 Key names, in upper or lower case:
 

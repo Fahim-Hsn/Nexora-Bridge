@@ -11,7 +11,7 @@ use nb_core::held::Held;
 use nb_core::layout::{Edge, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
-use nb_core::sender;
+use nb_core::{sender, Link};
 use nb_net::{UdpReceiver, UdpSender};
 use nb_platform::{Button, Display, InputCapture, InputInjector, RawEvent, Result, ScreenInfo};
 
@@ -133,7 +133,7 @@ fn switch_click_and_lose_the_peer() {
                 &fake,
                 &rx,
                 &mut router,
-                &AtomicBool::new(false),
+                &Link::default(),
                 &stop_tx,
             )
             .unwrap();
@@ -145,7 +145,7 @@ fn switch_click_and_lose_the_peer() {
             tx.send(RawEvent::MouseDelta { dx: -1, dy: 0 }).unwrap();
             fake.is_grabbed()
         });
-        wait_for("enter", || fake.has("abs 999 0"));
+        wait_for("enter", || fake.has("abs 998 0"));
 
         // Down the edge and against it: control comes back at the same height.
         wait_for("return over the edge", || {
@@ -235,14 +235,14 @@ fn both_machines_can_control_each_other() {
                 side,
                 Remap::default(),
             );
-            let controlled = receiver.controlled();
+            let link = receiver.link();
             let (f, stop) = (fake.clone(), &stop);
             s.spawn(move || serve(&mut net, &mut receiver, stop).unwrap());
             s.spawn(move || {
                 let mut client = UdpSender::connect(peer).unwrap();
                 let mut router =
                     Router::new(Edge::of(&[SCREEN], side), Config::default().return_hotkeys);
-                sender::run(&mut client, &f, &events, &mut router, &controlled, stop).unwrap();
+                sender::run(&mut client, &f, &events, &mut router, &link, stop).unwrap();
             });
             Machine { fake, input }
         };
@@ -253,13 +253,24 @@ fn both_machines_can_control_each_other() {
             pc.push(0, -1);
             pc.fake.is_grabbed()
         });
-        wait_for("enter", || mac.fake.has("abs 999 500"));
-        // The Mac's own mouse cannot take control now, or both would be grabbed.
-        for _ in 0..20 {
+        wait_for("enter", || mac.fake.has("abs 998 500"));
+        // The Mac's own mouse cannot take control now, or both would be grabbed. It ends the
+        // visit, and pushing on switches.
+        wait_for("the Mac's own mouse takes over", || {
             mac.push(999, 20);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!mac.fake.is_grabbed() && pc.fake.is_grabbed());
+            assert!(!(mac.fake.is_grabbed() && pc.fake.is_grabbed()));
+            mac.fake.is_grabbed()
+        });
+        assert!(!pc.fake.is_grabbed());
+        wait_for("back to the Mac again", || {
+            let (dx, dy) = (-20, 0);
+            mac.input.send(RawEvent::MouseDelta { dx, dy }).unwrap();
+            !mac.fake.is_grabbed()
+        });
+        wait_for("PC controls the Mac again", || {
+            pc.push(0, -1);
+            pc.fake.is_grabbed()
+        });
 
         wait_for("back to the PC", || {
             let (dx, dy) = (20, 0);
@@ -270,7 +281,7 @@ fn both_machines_can_control_each_other() {
             mac.push(999, 1);
             mac.fake.is_grabbed()
         });
-        wait_for("enter the PC", || pc.fake.has("abs 0 500"));
+        wait_for("enter the PC", || pc.fake.has("abs 1 500"));
         let (hid, down) = (0xE3, true);
         mac.input.send(RawEvent::Key { hid, down }).unwrap();
         wait_for("Cmd arrives as Ctrl", || pc.fake.has("key 0xe0 true"));

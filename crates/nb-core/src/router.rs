@@ -23,6 +23,8 @@ pub enum Action {
     Grab(bool),
     /// Put the local cursor here.
     MoveCursor(i32, i32),
+    /// Ask the peer, which controls this machine, to take its input back.
+    HandBack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +96,8 @@ impl Router {
         }
     }
 
-    /// While the peer controls this machine, control cannot go the other way.
+    /// While the peer controls this machine, control cannot go the other way. Trying to do so
+    /// ends the visit, see [`Action::HandBack`]; the next push then switches.
     pub fn set_controlled(&mut self, controlled: bool, out: Out) {
         self.controlled = controlled;
         if controlled {
@@ -189,10 +192,13 @@ impl Router {
         // A held button means a drag is going on.
         if edge.outward(dx) <= 0
             || !self.peer_alive
-            || self.controlled
             || self.held.any_button()
             || !edge.touches(cursor)
         {
+            return;
+        }
+        if self.controlled {
+            out(Action::HandBack);
             return;
         }
         self.remote = true;
@@ -218,6 +224,9 @@ impl Router {
         };
         let is_held = |k| self.keys.contains(k);
         if down && self.hotkeys.iter().any(|h| h.is_completed_by(hid, is_held)) {
+            if self.controlled {
+                out(Action::HandBack);
+            }
             self.return_home(ReturnReason::PanicHotkey, out);
             return;
         }
@@ -482,8 +491,15 @@ mod tests {
         let mut v = Vec::new();
         r.router.set_controlled(true, &mut |a| v.push(a));
         assert_eq!(v, home_actions());
-        r.send(RawEvent::MousePos { x: 0, y: 0 });
+        // Its own mouse and keyboard can end the visit.
+        r.send(RawEvent::MousePos { x: 500, y: 0 });
         assert_eq!(r.delta(-5, 0), []);
+        r.send(RawEvent::MousePos { x: 0, y: 0 });
+        assert_eq!(r.delta(-5, 0), [Action::HandBack]);
+        r.key(HID_LEFT_CTRL, true);
+        r.key(0xE2, true);
+        assert_eq!(r.key(HID_ESCAPE, true), [Action::HandBack]);
+        assert!(!r.router.is_remote());
         r.router.set_controlled(false, &mut |_| unreachable!());
         r.delta(-5, 0);
         assert!(r.router.is_remote());

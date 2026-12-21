@@ -13,11 +13,14 @@ use nb_protocol::Msg;
 use crate::config::Remap;
 use crate::held::{Held, KEY_LIMIT};
 use crate::layout::{Edge, Side};
-use crate::PEER_TIMEOUT;
+use crate::{Link, PEER_TIMEOUT};
 
 /// Socket timeout for [`serve`]: how often it looks at `stop` and the heartbeat.
 pub const POLL: Duration = Duration::from_millis(250);
 
+/// Where the cursor appears. Not on the edge itself, which programs like Barrier may block; the
+/// cursor would stay wherever it was.
+const ENTER_INSET: i32 = 1;
 /// How far the cursor has to be pushed against the edge to leave. It enters at that edge, so
 /// a tremble must not send it back.
 const PUSH_TO_LEAVE: i32 = 10;
@@ -37,8 +40,7 @@ pub struct Receiver<I, S> {
     push: i32,
     /// Movements since the start of the session without any `Enter`. `None` after the first.
     strays: Option<u32>,
-    /// Is this machine controlled? For the router of the same daemon.
-    controlled: Arc<AtomicBool>,
+    link: Arc<Link>,
     last_heard: Option<Instant>,
     inject_failed: bool,
 }
@@ -56,21 +58,23 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             control: None,
             push: 0,
             strays: Some(0),
-            controlled: Arc::default(),
+            link: Arc::default(),
             last_heard: None,
             inject_failed: false,
         }
     }
 
-    /// `true` while the peer controls this machine.
-    pub fn controlled(&self) -> Arc<AtomicBool> {
-        self.controlled.clone()
+    /// For the router of the same daemon.
+    pub fn link(&self) -> Arc<Link> {
+        self.link.clone()
     }
 
     fn set_control(&mut self, control: Option<(u32, Edge)>) {
         self.push = 0;
         self.control = control;
-        self.controlled.store(control.is_some(), Ordering::SeqCst);
+        self.link.hand_back.store(false, Ordering::SeqCst);
+        let controlled = control.is_some();
+        self.link.controlled.store(controlled, Ordering::SeqCst);
     }
 
     /// Forget what the peer did before.
@@ -91,8 +95,9 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         }
         let result = match *msg {
             Msg::Motion { dx, dy, .. } => {
+                let before = self.injector.cursor_pos();
                 let result = self.injector.mouse_move_rel(dx.into(), dy.into());
-                reply = self.pushed_over_the_edge(dx.into());
+                reply = self.pushed_over_the_edge(before, dx.into());
                 result
             }
             Msg::Scroll { dx, dy, .. } => self.injector.scroll(dx.into(), dy.into()),
@@ -117,7 +122,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 self.set_control(edge.map(|e| (seq, e)));
                 match self.control {
                     Some((_, edge)) => {
-                        let (x, y) = edge.point(y, 0);
+                        let (x, y) = edge.point(y, ENTER_INSET);
                         self.injector.mouse_move_abs(x, y)
                     }
                     None => Ok(()),
@@ -145,26 +150,36 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         reply
     }
 
-    /// Call after each injected motion. Returns the `Enter` that hands control back. It is
-    /// repeated while the user keeps pushing, so losing one does not matter.
-    fn pushed_over_the_edge(&mut self, dx: i32) -> Option<Msg> {
+    /// Call after each injected motion, with the cursor position before it. Returns the `Enter`
+    /// that hands control back. It is repeated while the user keeps pushing, so losing one
+    /// does not matter.
+    fn pushed_over_the_edge(&mut self, before: Option<(i32, i32)>, dx: i32) -> Option<Msg> {
         let Some((seq, edge)) = self.control else {
             return self.stray();
         };
-        let pos = self.injector.cursor_pos()?;
+        // Where the movement was going, not where it ended: programs like Barrier swallow
+        // every movement to the edge, so the cursor may never get there.
+        let (x, y) = (before?.0.saturating_add(dx), self.injector.cursor_pos()?.1);
         let outward = edge.outward(dx);
         // A held button means a drag is going on.
-        if outward < 0 || !edge.touches(pos) || self.held.any_button() {
+        if outward < 0 || !edge.touches((x, y)) || self.held.any_button() {
             self.push = 0;
             return None;
         }
         self.push = self.push.saturating_add(outward);
-        (self.push >= PUSH_TO_LEAVE).then(|| Msg::Enter {
-            x: edge.peer_x(),
-            y: edge.normalize_y(pos.1),
-            mods: 0,
-            seq,
-        })
+        (self.push >= PUSH_TO_LEAVE).then(|| leave_by(edge, y, seq))
+    }
+
+    /// The `Enter` that hands control back because the user asked for it on this machine. If
+    /// it gets lost, the user asks again.
+    fn hand_back(&mut self) -> Option<Msg> {
+        if !self.link.hand_back.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        let (seq, edge) = self.control?;
+        tracing::info!("handing control back: this machine's own input asked for it");
+        let y = self.injector.cursor_pos().map_or(0, |(_, y)| y);
+        Some(leave_by(edge, y, seq))
     }
 
     /// The peer moves the cursor of a machine that it never entered. `Leave` with `seq` 0
@@ -196,6 +211,15 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     }
 }
 
+fn leave_by(edge: Edge, y: i32, seq: u32) -> Msg {
+    Msg::Enter {
+        x: edge.peer_x(),
+        y: edge.normalize_y(y),
+        mods: 0,
+        seq,
+    }
+}
+
 /// Receive and inject until `stop` is set. Injecting on the receiving thread avoids a
 /// thread switch per event.
 pub fn serve<I: InputInjector, S: ScreenInfo>(
@@ -205,6 +229,7 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
 ) -> io::Result<()> {
     let mut last_rejected: Option<IpAddr> = None;
     let mut version_logged = false;
+    let mut peer = None;
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -215,6 +240,7 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
                 from,
                 new_session,
             }) => {
+                peer = Some(from);
                 if let Some(reply) = receiver.handle(&msg, new_session, Instant::now()) {
                     let _ = net.reply(from, &reply);
                 }
@@ -237,6 +263,10 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
                 version_logged = true;
             }
             Err(e) => break Err(e),
+        }
+        // Noticed after at most `POLL`.
+        if let (Some(to), Some(msg)) = (peer, receiver.hand_back()) {
+            let _ = net.reply(to, &msg);
         }
         receiver.check_timeout(Instant::now());
     };
@@ -332,7 +362,7 @@ mod tests {
         assert_eq!(
             r.injector.0,
             [
-                Did::Abs(1439, 0),
+                Did::Abs(1438, 0),
                 Did::Rel(-3, 4),
                 Did::Button(btn, true),
                 Did::Button(btn, false),
@@ -365,6 +395,35 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_the_cursor_cannot_reach_still_hands_control_back() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let (x, y, mods, seq) = (NORM_MAX, 0, 0, 7);
+        r.handle(&Msg::Enter { x, y, mods, seq }, false, now);
+        // The recorder never moves the cursor, like Windows when a hook swallows the movement.
+        r.injector.1 = Some((1434, 0));
+        let mut push = |dx| r.handle(&Msg::Motion { seq: 1, dx, dy: 0 }, false, now);
+        assert_eq!(push(4), None, "does not reach the edge");
+        assert_eq!(push(7), None);
+        assert!(push(7).is_some());
+    }
+
+    #[test]
+    fn own_input_hands_control_back_once() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let ask = |r: &Receiver<_, _>| r.link().hand_back.store(true, Ordering::SeqCst);
+        let enter = |x, y, seq| Msg::Enter { x, y, mods: 0, seq };
+        r.injector.1 = Some((700, 899));
+        ask(&r);
+        assert_eq!(r.hand_back(), None, "not controlled");
+        ask(&r);
+        r.handle(&enter(NORM_MAX, 0, 7), false, now);
+        assert_eq!(r.hand_back(), None, "asked before this visit");
+        ask(&r);
+        assert_eq!(r.hand_back(), Some(enter(0, NORM_MAX, 7)));
+        assert_eq!(r.hand_back(), None);
+    }
+
+    #[test]
     fn a_restarted_receiver_hands_control_back() {
         let (mut r, now) = (receiver(), Instant::now());
         let motion = Msg::Motion {
@@ -379,9 +438,9 @@ mod tests {
         // After a regular visit, late movements are nothing special.
         let (x, y, mods, seq) = (0, 0, 0, 1);
         r.handle(&Msg::Enter { x, y, mods, seq }, false, now);
-        assert!(r.controlled().load(Ordering::SeqCst));
+        assert!(r.link().controlled.load(Ordering::SeqCst));
         r.handle(&Msg::Leave { seq }, false, now);
-        assert!(!r.controlled().load(Ordering::SeqCst));
+        assert!(!r.link().controlled.load(Ordering::SeqCst));
         for _ in 0..=STRAY_LIMIT {
             assert_eq!(r.handle(&motion, false, now), None);
         }
