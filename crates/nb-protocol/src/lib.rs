@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+pub mod keymap;
+
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
