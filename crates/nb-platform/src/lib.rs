@@ -69,8 +69,8 @@ pub trait InputInjector: Send {
     /// Units and signs as in [`RawEvent::Scroll`].
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()>;
     /// Where the injected cursor is now, always on a display. Unlike
-    /// [`ScreenInfo::cursor_pos`] this includes the event injected last. `None` before the
-    /// first mouse event, or if the injector does not track it.
+    /// [`ScreenInfo::cursor_pos`] this includes the event injected last. `None` if the
+    /// injector does not know it.
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         None
     }
