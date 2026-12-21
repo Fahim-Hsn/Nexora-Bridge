@@ -1,8 +1,11 @@
 //! Platform traits. Each OS implements them in its own crate
 //! (`nb-platform-win`, `nb-platform-mac`). See docs/ARCHITECTURE.md, "Platform layer".
 
+mod outbox;
+
 use crossbeam_channel::Sender;
 pub use nb_protocol::Button;
+pub use outbox::{Outbox, Sent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {

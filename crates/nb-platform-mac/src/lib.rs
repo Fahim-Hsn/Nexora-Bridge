@@ -1,6 +1,7 @@
 //! macOS platform layer. Compiles to an empty crate on other OSes.
 #![cfg(target_os = "macos")]
 
+mod capture;
 mod clicks;
 mod injector;
 mod keyboard;
@@ -8,6 +9,7 @@ mod lock;
 mod screens;
 mod scroll;
 
+pub use capture::MacCapture;
 pub use injector::MacInjector;
 pub use screens::MacScreens;
 

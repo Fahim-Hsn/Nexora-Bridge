@@ -9,9 +9,9 @@ use core_foundation_sys::preferences::{
 };
 
 /// Wheel units (1/120 notch) per notch.
-const NOTCH: i64 = 120;
+pub const NOTCH: i64 = 120;
 /// Roughly three lines of text, the distance of one notch on Windows.
-const PIXELS_PER_NOTCH: i64 = 48;
+pub const PIXELS_PER_NOTCH: i64 = 48;
 /// After a pause this long, read the natural scrolling setting again.
 const REREAD_AFTER: Duration = Duration::from_secs(1);
 
