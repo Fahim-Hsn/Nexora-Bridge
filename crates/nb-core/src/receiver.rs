@@ -45,6 +45,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         }
         let result = match *msg {
             Msg::Motion { dx, dy, .. } => self.injector.mouse_move_rel(dx.into(), dy.into()),
+            Msg::Scroll { dx, dy, .. } => self.injector.scroll(dx.into(), dy.into()),
             // Repeated presses or releases are ignored.
             Msg::Button { btn, down } if self.held.set(btn, down) => {
                 self.injector.button(btn, down)
@@ -66,7 +67,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 self.release_all("requested by the peer");
                 Ok(())
             }
-            _ => Ok(()), // Key, Scroll: v0.2
+            _ => Ok(()), // Key: v0.2
         };
         if let Err(error) = result {
             // Once is enough; this can happen hundreds of times per second.

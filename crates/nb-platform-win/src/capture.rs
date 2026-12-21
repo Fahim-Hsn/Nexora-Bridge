@@ -28,8 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, HOOKPROC,
     KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN,
     SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    XBUTTON1,
 };
 
 use crate::outbox::{Outbox, Sent};
@@ -243,8 +244,14 @@ fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32))
         }
         return grab;
     }
+    if let Some(scroll) = wheel(message, info.mouseData) {
+        if grab {
+            emit(scroll);
+        }
+        return grab;
+    }
     let Some((btn, down)) = button(message, info.mouseData) else {
-        return grab; // The wheel: v0.2 sends it.
+        return grab;
     };
     let mut swallowed = SWALLOWED.get();
     let swallow = swallowed.update(btn, down, grab);
@@ -260,6 +267,16 @@ fn is_stale(time: u32) -> bool {
     CENTERED_AT
         .get()
         .is_some_and(|t| time.wrapping_sub(t) as i32 <= 0)
+}
+
+/// The amount is a signed number in the upper half of `data`, 120 per notch.
+fn wheel(message: u32, data: u32) -> Option<RawEvent> {
+    let amount = i32::from((data >> 16) as i16);
+    match message {
+        WM_MOUSEWHEEL => Some(RawEvent::Scroll { dx: 0, dy: amount }),
+        WM_MOUSEHWHEEL => Some(RawEvent::Scroll { dx: amount, dy: 0 }),
+        _ => None,
+    }
 }
 
 fn button(message: u32, data: u32) -> Option<(Button, bool)> {
@@ -447,6 +464,20 @@ mod tests {
     fn only_hotkey_keys_leave_the_hook() {
         let sent: Vec<u16> = (0..=0xFF).filter_map(hotkey_hid).collect();
         assert_eq!(sent, [0x29, 0x4A, 0xE0, 0xE4, 0xE2, 0xE6]);
+    }
+
+    #[test]
+    fn the_wheel_is_reported_and_swallowed_only_while_grabbed() {
+        let rx = connect();
+        let mut info = at(0, 0);
+        info.mouseData = (-120i16 as u16 as u32) << 16;
+        assert!(!on_mouse(WM_MOUSEWHEEL, &info, false, (0, 0)));
+        assert!(rx.try_recv().is_err());
+        assert!(on_mouse(WM_MOUSEWHEEL, &info, true, (0, 0)));
+        assert_eq!(rx.try_recv(), Ok(RawEvent::Scroll { dx: 0, dy: -120 }));
+        info.mouseData = 30 << 16;
+        assert!(on_mouse(WM_MOUSEHWHEEL, &info, true, (0, 0)));
+        assert_eq!(rx.try_recv(), Ok(RawEvent::Scroll { dx: 30, dy: 0 }));
     }
 
     #[test]

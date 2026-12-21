@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.1
-Current branch: feat/v0.1-mouse
+Current milestone: v0.2
+Current branch: feat/v0.2-keyboard
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -12,12 +12,25 @@ Current branch: feat/v0.1-mouse
 - [x] 🧑 Mac cursor moves/clicks from fake-sender — confirmed by Fahim 2026-12-21 (circle, double-click, drag); loopback latency with real injection p99 0.468 ms
 - [x] 🧑 Windows → Mac works, panic hotkey returns — confirmed by Fahim 2026-12-21, drag included. Latency p99 < 10 ms was **not** met over Wi-Fi (round trip 10 to 21 ms); accepted for v0.1 because Fahim does not notice it, measure again in v0.3
 
+## v0.2 tasks
+- [x] [any] Scroll Windows → Mac, shared part: router, receiver, protocol units (1/120 notch, positive dy = up, positive dx = right)
+- [x] [win] Capture the wheel, vertical and horizontal, only while the Mac is controlled
+- [ ] [mac] Inject scrolling in `MacInjector::scroll`, natural scrolling respected
+- [ ] [any] HID keymap tables (Windows scan code ↔ HID ↔ macOS kVK) with round-trip tests; modifier remap from config (default Ctrl→Cmd)
+- [ ] [any] keystate tracking; `ReleaseAll` on Leave, disconnect, panic hook
+- [ ] [win] Keyboard capture with WH_KEYBOARD_LL
+- [ ] [mac] Keyboard injection
+- [ ] [any] Return over the right edge of the Mac
+- [ ] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout`
+- [ ] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll
+- [ ] 🧑 One hour of real use both ways, zero stuck keys
+
 ## Waiting for Fahim
-Merge PR #1 (`v0.1: one-way mouse`) into `main`.
+Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-After the merge, create `feat/v0.2-keyboard` from `origin/main` and copy the v0.2 tasks from AGENT_PLAN.md. Start with scrolling, which Fahim missed in the v0.1 test.
+macOS: `MacInjector::scroll`. Windows: HID keymap, then keyboard capture.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.

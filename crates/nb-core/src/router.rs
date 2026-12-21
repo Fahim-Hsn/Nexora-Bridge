@@ -50,7 +50,8 @@ pub struct Router {
     /// Motion not sent yet.
     pending: (i32, i32),
     last_motion: Option<Instant>,
-    motion_seq: u16,
+    /// Shared by motion and scroll, because the receiver drops late ones by one counter.
+    datagram_seq: u16,
     switch_seq: u32,
 }
 
@@ -66,7 +67,7 @@ impl Router {
             alt: [false; 2],
             pending: (0, 0),
             last_motion: None,
-            motion_seq: 0,
+            datagram_seq: 0,
             switch_seq: 0,
         }
     }
@@ -103,7 +104,17 @@ impl Router {
                 }
             }
             RawEvent::Key { hid, down } => self.hotkey(hid, down, out),
-            RawEvent::Scroll { .. } => {} // v0.2
+            RawEvent::Scroll { dx, dy } if self.remote => {
+                // First put the cursor over what the user scrolls.
+                self.flush(now, out);
+                let seq = self.next_seq();
+                out(Action::Send(Msg::Scroll {
+                    seq,
+                    dx: clamp_i16(dx),
+                    dy: clamp_i16(dy),
+                }));
+            }
+            RawEvent::Scroll { .. } => {}
         }
     }
 
@@ -176,19 +187,20 @@ impl Router {
         }
     }
 
+    fn next_seq(&mut self) -> u16 {
+        self.datagram_seq = self.datagram_seq.wrapping_add(1);
+        self.datagram_seq
+    }
+
     fn flush(&mut self, now: Instant, out: Out) {
         while self.pending != (0, 0) {
             let dx = clamp_i16(self.pending.0);
             let dy = clamp_i16(self.pending.1);
             self.pending.0 -= i32::from(dx);
             self.pending.1 -= i32::from(dy);
-            self.motion_seq = self.motion_seq.wrapping_add(1);
+            let seq = self.next_seq();
             self.last_motion = Some(now);
-            out(Action::Send(Msg::Motion {
-                seq: self.motion_seq,
-                dx,
-                dy,
-            }));
+            out(Action::Send(Msg::Motion { seq, dx, dy }));
         }
     }
 }
@@ -309,6 +321,20 @@ mod tests {
         assert_eq!(
             r.send(RawEvent::Button { btn, down }),
             [motion(2, 5, 5), Action::Send(Msg::Button { btn, down })]
+        );
+    }
+
+    #[test]
+    fn scroll_goes_to_the_peer_after_pending_motion() {
+        let scroll = RawEvent::Scroll { dx: 0, dy: -120 };
+        assert_eq!(Rig::new().send(scroll), []);
+        let mut r = Rig::remote();
+        r.delta(1, 1);
+        r.delta(5, 5);
+        let (seq, dx, dy) = (3, 0, -120);
+        assert_eq!(
+            r.send(scroll),
+            [motion(2, 5, 5), Action::Send(Msg::Scroll { seq, dx, dy })]
         );
     }
 
