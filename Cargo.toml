@@ -23,6 +23,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = "2"
 anyhow = "1"
 crossbeam-channel = "0.5"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 tracing = "0.1"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
