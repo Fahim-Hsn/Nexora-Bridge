@@ -10,9 +10,9 @@ use nb_net::{Incoming, UdpReceiver};
 use nb_platform::{InputInjector, ScreenInfo};
 use nb_protocol::Msg;
 
+use crate::config::Remap;
 use crate::held::{Held, KEY_LIMIT};
 use crate::layout::{Edge, Side};
-use crate::remap;
 use crate::PEER_TIMEOUT;
 
 /// Socket timeout for [`serve`]: how often it looks at `stop` and the heartbeat.
@@ -30,6 +30,7 @@ pub struct Receiver<I, S> {
     screens: S,
     held: Held,
     side: Side,
+    remap: Remap,
     /// While this machine is controlled: the `seq` of the `Enter`, and the edge to leave by.
     control: Option<(u32, Edge)>,
     /// How far the cursor has been pushed against that edge.
@@ -43,13 +44,15 @@ pub struct Receiver<I, S> {
 }
 
 impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
-    /// `side` is where the controlling machine is. `held` is shared so that a panic hook can release the buttons too.
-    pub fn new(injector: I, screens: S, held: Held, side: Side) -> Self {
+    /// `side` is where the controlling machine is. `held` is shared so that a panic hook can
+    /// release the buttons too.
+    pub fn new(injector: I, screens: S, held: Held, side: Side, remap: Remap) -> Self {
         Self {
             injector,
             screens,
             held,
             side,
+            remap,
             control: None,
             push: 0,
             strays: Some(0),
@@ -98,7 +101,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 self.injector.button(btn, down)
             }
             Msg::Key { hid, down, .. } if hid < KEY_LIMIT => {
-                let hid = remap::to_local(hid);
+                let hid = self.remap.to_local(hid);
                 // Repeated presses are key repeat; repeated releases are ignored.
                 if self.held.set_key(hid, down) || down {
                     self.injector.key(hid, down)
@@ -295,7 +298,8 @@ mod tests {
     }
 
     fn receiver() -> Receiver<Recorder, Screens> {
-        Receiver::new(Recorder::default(), Screens, Held::default(), Side::Right)
+        let (held, remap) = (Held::default(), Remap::default());
+        Receiver::new(Recorder::default(), Screens, held, Side::Right, remap)
     }
 
     fn press(btn: Button) -> Msg {

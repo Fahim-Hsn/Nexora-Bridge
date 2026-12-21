@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use nb_core::config::{Config, Remap};
 use nb_core::held::Held;
 use nb_core::layout::{Edge, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
@@ -113,11 +114,20 @@ fn switch_click_and_lose_the_peer() {
         let _stop = (StopOnDrop(&stop_rx), StopOnDrop(&stop_tx));
         let listener = s.spawn(|| {
             let held = Held::default();
-            let mut r = Receiver::new(fake.clone(), fake.clone(), held, Side::Right);
+            let mut r = Receiver::new(
+                fake.clone(),
+                fake.clone(),
+                held,
+                Side::Right,
+                Remap::default(),
+            );
             serve(&mut server, &mut r, &stop_rx).unwrap();
         });
         let controller = s.spawn(|| {
-            let mut router = Router::new(Edge::of(&[SCREEN], Side::Left));
+            let mut router = Router::new(
+                Edge::of(&[SCREEN], Side::Left),
+                Config::default().return_hotkeys,
+            );
             sender::run(
                 &mut client,
                 &fake,
@@ -218,13 +228,20 @@ fn both_machines_can_control_each_other() {
             inputs.push(input.clone());
             let fake = Fake::default();
             let mut net = nets.remove(0);
-            let mut receiver = Receiver::new(fake.clone(), fake.clone(), Held::default(), side);
+            let mut receiver = Receiver::new(
+                fake.clone(),
+                fake.clone(),
+                Held::default(),
+                side,
+                Remap::default(),
+            );
             let controlled = receiver.controlled();
             let (f, stop) = (fake.clone(), &stop);
             s.spawn(move || serve(&mut net, &mut receiver, stop).unwrap());
             s.spawn(move || {
                 let mut client = UdpSender::connect(peer).unwrap();
-                let mut router = Router::new(Edge::of(&[SCREEN], side));
+                let mut router =
+                    Router::new(Edge::of(&[SCREEN], side), Config::default().return_hotkeys);
                 sender::run(&mut client, &f, &events, &mut router, &controlled, stop).unwrap();
             });
             Machine { fake, input }

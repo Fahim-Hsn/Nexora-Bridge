@@ -7,7 +7,7 @@ Usage:
   nexora-bridge-daemon --link <ip> [--port <n>]
       Share mouse and keyboard with the computer at <ip>, in both directions. Run it on
       both computers. The Mac is on the left of the Windows PC.
-      Ctrl+Alt+Home or Ctrl+Alt+Esc returns control.
+      Ctrl+Alt+Home or Ctrl+Alt+Esc returns control, unless config.toml says otherwise.
   nexora-bridge-daemon --listen [--allow <ip>] [--port <n>] [--dry-run]
       Only be controlled. Accepts input from <ip> only (default: this computer).
       --dry-run receives input without injecting it.
@@ -16,12 +16,14 @@ Usage:
   nexora-bridge-daemon --dry-run
       Show what is captured on this computer without sending it. Keys are only counted.
 
-The default port is 47200 (UDP). v0.1 is not encrypted: use it on a trusted network.";
+The default port is 47200 (UDP). Nothing is encrypted yet: use it on a trusted network.
+Port, hotkeys and key remapping can be set in config.toml, see docs/CONFIG.md.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args {
     pub mode: Mode,
-    pub port: u16,
+    /// `None` means the one from the config file.
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,7 +44,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     let mut args = args.into_iter();
     let (mut listen, mut dry_run) = (false, false);
     let (mut allow, mut peer, mut link) = (None, None, None);
-    let mut port = nb_net::DEFAULT_PORT;
+    let mut port = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -53,7 +55,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             "--link" => link = Some(ip(&value()?)?),
             "--port" => {
                 let v = value()?;
-                port = v.parse().map_err(|_| format!("not a port: {v}"))?;
+                port = Some(v.parse().map_err(|_| format!("not a port: {v}"))?);
             }
             "--help" | "-h" => return Ok(None),
             _ => return Err(format!("unknown argument: {arg}")),
@@ -104,9 +106,10 @@ mod tests {
         );
         let a = p("--peer 10.0.0.2 --port 5000").unwrap().unwrap();
         assert_eq!(a.mode, Mode::Peer([10, 0, 0, 2].into()));
-        assert_eq!(a.port, 5000);
+        assert_eq!(a.port, Some(5000));
         let link = p("--link 10.0.0.2").unwrap().unwrap();
         assert_eq!(link.mode, Mode::Link([10, 0, 0, 2].into()));
+        assert_eq!(link.port, None);
         assert_eq!(p("--dry-run").unwrap().unwrap().mode, Mode::CaptureDryRun);
         assert_eq!(p("--help"), Ok(None));
     }

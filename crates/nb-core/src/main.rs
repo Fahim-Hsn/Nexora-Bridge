@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use args::Mode;
+use nb_core::config::Config;
 use nb_core::held::Held;
 use nb_core::layout::{Edge, PEER_SIDE};
 use nb_core::receiver::{serve, Receiver, POLL};
@@ -39,17 +40,22 @@ fn main() -> anyhow::Result<()> {
         "nexora-bridge-daemon starting"
     );
 
+    let mut config = Config::load()?;
+    if let Some(port) = args.port {
+        config.port = port;
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
 
     match args.mode {
-        Mode::Link(ip) => link(ip, args.port, &stop)?,
+        Mode::Link(ip) => link(ip, config, &stop)?,
         Mode::Listen { allow, dry_run } => {
-            let (mut net, mut receiver) = listen(allow, args.port, dry_run)?;
+            let (mut net, mut receiver) = listen(allow, &config, dry_run)?;
             serve(&mut net, &mut receiver, &stop)?;
         }
-        Mode::Peer(ip) => control((ip, args.port).into(), &AtomicBool::new(false), &stop)?,
+        Mode::Peer(ip) => control(ip, config, &AtomicBool::new(false), &stop)?,
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     tracing::info!("stopped");
@@ -60,8 +66,8 @@ type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
 
 /// Both directions. The receiver has its own thread, so that injecting never waits for
 /// capturing.
-fn link(ip: IpAddr, port: u16, stop: &AtomicBool) -> anyhow::Result<()> {
-    let (mut net, mut receiver) = listen(ip, port, false)?;
+fn link(ip: IpAddr, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
+    let (mut net, mut receiver) = listen(ip, &config, false)?;
     let controlled = receiver.controlled();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
@@ -70,14 +76,19 @@ fn link(ip: IpAddr, port: u16, stop: &AtomicBool) -> anyhow::Result<()> {
             stop.store(true, Ordering::Relaxed);
             result
         });
-        let result = control((ip, port).into(), &controlled, stop);
+        let result = control(ip, config, &controlled, stop);
         stop.store(true, Ordering::Relaxed);
         served.join().expect("receiver thread panicked")?;
         result
     })
 }
 
-fn listen(allow: IpAddr, port: u16, dry_run: bool) -> anyhow::Result<(UdpReceiver, LocalReceiver)> {
+fn listen(
+    allow: IpAddr,
+    config: &Config,
+    dry_run: bool,
+) -> anyhow::Result<(UdpReceiver, LocalReceiver)> {
+    let port = config.port;
     let held = Held::default();
     let injector: Box<dyn InputInjector> = if dry_run {
         Box::new(platform::NullInjector)
@@ -94,14 +105,27 @@ fn listen(allow: IpAddr, port: u16, dry_run: bool) -> anyhow::Result<(UdpReceive
     }
     Ok((
         net,
-        Receiver::new(injector, platform::Screens, held, PEER_SIDE),
+        Receiver::new(
+            injector,
+            platform::Screens,
+            held,
+            PEER_SIDE,
+            config.remap.clone(),
+        ),
     ))
 }
 
-fn control(peer: SocketAddr, controlled: &AtomicBool, stop: &AtomicBool) -> anyhow::Result<()> {
+fn control(
+    ip: IpAddr,
+    config: Config,
+    controlled: &AtomicBool,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    let peer = SocketAddr::from((ip, config.port));
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
     let mut net = UdpSender::connect(peer)?;
-    let mut router = Router::new(Edge::of(&platform::Screens.displays(), PEER_SIDE));
+    let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
+    let mut router = Router::new(edge, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
     tracing::info!(%peer, "controlling: push the cursor against the edge to switch");
