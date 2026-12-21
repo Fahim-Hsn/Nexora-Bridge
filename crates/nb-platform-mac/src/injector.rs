@@ -180,6 +180,11 @@ impl InputInjector for MacInjector {
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
+
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        self.last_event?;
+        Some((self.pos.0.floor() as i32, self.pos.1.floor() as i32))
+    }
 }
 
 fn move_type(held: Option<Button>) -> CGEventType {
@@ -242,6 +247,17 @@ mod tests {
         assert_eq!(i.held, [Some(Button::Left), None, None, None, None]);
         i.set_held(Button::Left, false);
         assert_eq!(i.held, [None; 5]);
+    }
+
+    #[test]
+    fn cursor_pos_is_the_tracked_position() {
+        let mut i = injector();
+        assert_eq!(i.cursor_pos(), None);
+        i.last_event = Some(Instant::now());
+        i.pos = (1439.0, 20.9);
+        assert_eq!(i.cursor_pos(), Some((1439, 20)));
+        let boxed: Box<dyn InputInjector> = Box::new(i);
+        assert_eq!(InputInjector::cursor_pos(&boxed), Some((1439, 20)));
     }
 
     #[test]
