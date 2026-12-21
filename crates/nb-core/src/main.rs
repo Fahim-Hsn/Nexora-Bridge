@@ -44,15 +44,40 @@ fn main() -> anyhow::Result<()> {
     ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
 
     match args.mode {
-        Mode::Listen { allow, dry_run } => listen(allow, args.port, dry_run, &stop)?,
-        Mode::Peer(ip) => control((ip, args.port).into(), &stop)?,
+        Mode::Link(ip) => link(ip, args.port, &stop)?,
+        Mode::Listen { allow, dry_run } => {
+            let (mut net, mut receiver) = listen(allow, args.port, dry_run)?;
+            serve(&mut net, &mut receiver, &stop)?;
+        }
+        Mode::Peer(ip) => control((ip, args.port).into(), &AtomicBool::new(false), &stop)?,
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     tracing::info!("stopped");
     Ok(())
 }
 
-fn listen(allow: IpAddr, port: u16, dry_run: bool, stop: &AtomicBool) -> anyhow::Result<()> {
+type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
+
+/// Both directions. The receiver has its own thread, so that injecting never waits for
+/// capturing.
+fn link(ip: IpAddr, port: u16, stop: &AtomicBool) -> anyhow::Result<()> {
+    let (mut net, mut receiver) = listen(ip, port, false)?;
+    let controlled = receiver.controlled();
+    std::thread::scope(|s| {
+        let served = s.spawn(move || {
+            let result = serve(&mut net, &mut receiver, stop);
+            // One half alone would leave the user without a way back.
+            stop.store(true, Ordering::Relaxed);
+            result
+        });
+        let result = control((ip, port).into(), &controlled, stop);
+        stop.store(true, Ordering::Relaxed);
+        served.join().expect("receiver thread panicked")?;
+        result
+    })
+}
+
+fn listen(allow: IpAddr, port: u16, dry_run: bool) -> anyhow::Result<(UdpReceiver, LocalReceiver)> {
     let held = Held::default();
     let injector: Box<dyn InputInjector> = if dry_run {
         Box::new(platform::NullInjector)
@@ -61,25 +86,26 @@ fn listen(allow: IpAddr, port: u16, dry_run: bool, stop: &AtomicBool) -> anyhow:
         release_on_panic(held.clone());
         injector
     };
-    let mut net = UdpReceiver::bind(allow, port, POLL)
+    let net = UdpReceiver::bind(allow, port, POLL)
         .with_context(|| format!("could not listen on UDP port {port}"))?;
     tracing::info!(%allow, port, dry_run, "listening");
     if allow.is_loopback() {
         tracing::info!("only this computer can connect; use --allow <ip> for another one");
     }
-    let mut receiver = Receiver::new(injector, platform::Screens, held, PEER_SIDE);
-    serve(&mut net, &mut receiver, stop)?;
-    Ok(())
+    Ok((
+        net,
+        Receiver::new(injector, platform::Screens, held, PEER_SIDE),
+    ))
 }
 
-fn control(peer: SocketAddr, stop: &AtomicBool) -> anyhow::Result<()> {
+fn control(peer: SocketAddr, controlled: &AtomicBool, stop: &AtomicBool) -> anyhow::Result<()> {
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
     let mut net = UdpSender::connect(peer)?;
     let mut router = Router::new(Edge::of(&platform::Screens.displays(), PEER_SIDE));
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
     tracing::info!(%peer, "controlling: push the cursor against the edge to switch");
-    let result = sender::run(&mut net, &*capture, &rx, &mut router, stop);
+    let result = sender::run(&mut net, &*capture, &rx, &mut router, controlled, stop);
     capture.set_grab(false);
     capture.stop();
     Ok(result?)

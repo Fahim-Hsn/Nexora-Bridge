@@ -110,6 +110,7 @@ fn switch_click_and_lose_the_peer() {
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
 
     std::thread::scope(|s| {
+        let _stop = (StopOnDrop(&stop_rx), StopOnDrop(&stop_tx));
         let listener = s.spawn(|| {
             let held = Held::default();
             let mut r = Receiver::new(fake.clone(), fake.clone(), held, Side::Right);
@@ -117,7 +118,15 @@ fn switch_click_and_lose_the_peer() {
         });
         let controller = s.spawn(|| {
             let mut router = Router::new(Edge::of(&[SCREEN], Side::Left));
-            sender::run(&mut client, &fake, &rx, &mut router, &stop_tx).unwrap();
+            sender::run(
+                &mut client,
+                &fake,
+                &rx,
+                &mut router,
+                &AtomicBool::new(false),
+                &stop_tx,
+            )
+            .unwrap();
         });
 
         // Pushing against the edge switches as soon as the peer has answered a ping.
@@ -164,5 +173,96 @@ fn switch_click_and_lose_the_peer() {
 
         stop_tx.store(true, Ordering::Relaxed);
         controller.join().unwrap();
+    });
+}
+
+/// Stops the threads when a check fails; otherwise the test would hang instead of failing.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One of two linked machines. Its screen, cursor and grab are in `fake`.
+struct Machine {
+    fake: Fake,
+    /// Where its own mouse and keyboard are plugged in.
+    input: Sender<RawEvent>,
+}
+
+impl Machine {
+    /// Push its own mouse sideways while the cursor is at `x`.
+    fn push(&self, x: i32, dx: i32) {
+        self.input.send(RawEvent::MousePos { x, y: 500 }).unwrap();
+        self.input.send(RawEvent::MouseDelta { dx, dy: 0 }).unwrap();
+    }
+}
+
+#[test]
+fn both_machines_can_control_each_other() {
+    let stop = AtomicBool::new(false);
+    let mut nets: Vec<_> = (0..2)
+        .map(|_| UdpReceiver::bind(Ipv4Addr::LOCALHOST.into(), 0, POLL).unwrap())
+        .collect();
+    let addrs: Vec<_> = nets.iter().map(|n| n.local_addr().unwrap()).collect();
+    // Keeps the channels open until the threads have stopped; a closed one is an error.
+    let mut inputs = Vec::new();
+
+    std::thread::scope(|s| {
+        let _stop = StopOnDrop(&stop);
+        // The PC has its peer on the left, the Mac on the right.
+        let mut start = |side, peer| {
+            let (input, events) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
+            inputs.push(input.clone());
+            let fake = Fake::default();
+            let mut net = nets.remove(0);
+            let mut receiver = Receiver::new(fake.clone(), fake.clone(), Held::default(), side);
+            let controlled = receiver.controlled();
+            let (f, stop) = (fake.clone(), &stop);
+            s.spawn(move || serve(&mut net, &mut receiver, stop).unwrap());
+            s.spawn(move || {
+                let mut client = UdpSender::connect(peer).unwrap();
+                let mut router = Router::new(Edge::of(&[SCREEN], side));
+                sender::run(&mut client, &f, &events, &mut router, &controlled, stop).unwrap();
+            });
+            Machine { fake, input }
+        };
+        let pc = start(Side::Left, addrs[1]);
+        let mac = start(Side::Right, addrs[0]);
+
+        wait_for("PC controls the Mac", || {
+            pc.push(0, -1);
+            pc.fake.is_grabbed()
+        });
+        wait_for("enter", || mac.fake.has("abs 999 500"));
+        // The Mac's own mouse cannot take control now, or both would be grabbed.
+        for _ in 0..20 {
+            mac.push(999, 20);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!mac.fake.is_grabbed() && pc.fake.is_grabbed());
+
+        wait_for("back to the PC", || {
+            let (dx, dy) = (20, 0);
+            pc.input.send(RawEvent::MouseDelta { dx, dy }).unwrap();
+            !pc.fake.is_grabbed()
+        });
+        wait_for("Mac controls the PC", || {
+            mac.push(999, 1);
+            mac.fake.is_grabbed()
+        });
+        wait_for("enter the PC", || pc.fake.has("abs 0 500"));
+        let (hid, down) = (0xE3, true);
+        mac.input.send(RawEvent::Key { hid, down }).unwrap();
+        wait_for("Cmd arrives as Ctrl", || pc.fake.has("key 0xe0 true"));
+        wait_for("back to the Mac", || {
+            let (dx, dy) = (-20, 0);
+            mac.input.send(RawEvent::MouseDelta { dx, dy }).unwrap();
+            !mac.fake.is_grabbed()
+        });
+        assert!(mac.fake.has("local cursor 989 500"));
+        wait_for("release", || pc.fake.has("key 0xe0 false"));
     });
 }

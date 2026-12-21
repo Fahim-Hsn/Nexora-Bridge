@@ -38,6 +38,9 @@ pub enum ReturnReason {
     PanicHotkey,
     PeerEdge,
     PeerLost,
+    PeerRestarted,
+    /// Both sides switched at the same moment.
+    PeerTookControl,
     Shutdown,
 }
 
@@ -48,6 +51,8 @@ pub struct Router {
     edge: Option<Edge>,
     remote: bool,
     peer_alive: bool,
+    /// The peer controls this machine.
+    controlled: bool,
     cursor: Option<(i32, i32)>,
     held: Held,
     /// Keys that are down.
@@ -68,6 +73,7 @@ impl Router {
             edge,
             remote: false,
             peer_alive: false,
+            controlled: false,
             cursor: None,
             held: Held::default(),
             keys: KeySet::default(),
@@ -90,6 +96,14 @@ impl Router {
         self.peer_alive = alive;
         if !alive {
             self.return_home(ReturnReason::PeerLost, out);
+        }
+    }
+
+    /// While the peer controls this machine, control cannot go the other way.
+    pub fn set_controlled(&mut self, controlled: bool, out: Out) {
+        self.controlled = controlled;
+        if controlled {
+            self.return_home(ReturnReason::PeerTookControl, out);
         }
     }
 
@@ -180,6 +194,7 @@ impl Router {
         // A held button means a drag is going on.
         if edge.outward(dx) <= 0
             || !self.peer_alive
+            || self.controlled
             || self.held.any_button()
             || !edge.touches(cursor)
         {
@@ -450,6 +465,19 @@ mod tests {
         assert_eq!(actions[0], Action::MoveCursor(10, 1079));
         assert_eq!(actions[1..], home_actions());
         assert_eq!(edge(1), [], "already back");
+    }
+
+    #[test]
+    fn a_controlled_machine_does_not_take_control() {
+        let mut r = Rig::remote();
+        let mut v = Vec::new();
+        r.router.set_controlled(true, &mut |a| v.push(a));
+        assert_eq!(v, home_actions());
+        r.send(RawEvent::MousePos { x: 0, y: 0 });
+        assert_eq!(r.delta(-5, 0), []);
+        r.router.set_controlled(false, &mut |_| unreachable!());
+        r.delta(-5, 0);
+        assert!(r.router.is_remote());
     }
 
     #[test]

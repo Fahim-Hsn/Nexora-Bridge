@@ -3,6 +3,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nb_net::{Incoming, UdpReceiver};
@@ -20,6 +21,9 @@ pub const POLL: Duration = Duration::from_millis(250);
 /// How far the cursor has to be pushed against the edge to leave. It enters at that edge, so
 /// a tremble must not send it back.
 const PUSH_TO_LEAVE: i32 = 10;
+/// After this many movements without an `Enter`, this machine must have been restarted while it
+/// was controlled. A few can simply have overtaken the `Enter`.
+const STRAY_LIMIT: u32 = 20;
 
 pub struct Receiver<I, S> {
     injector: I,
@@ -30,6 +34,10 @@ pub struct Receiver<I, S> {
     control: Option<(u32, Edge)>,
     /// How far the cursor has been pushed against that edge.
     push: i32,
+    /// Movements since the start of the session without any `Enter`. `None` after the first.
+    strays: Option<u32>,
+    /// Is this machine controlled? For the router of the same daemon.
+    controlled: Arc<AtomicBool>,
     last_heard: Option<Instant>,
     inject_failed: bool,
 }
@@ -44,16 +52,35 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             side,
             control: None,
             push: 0,
+            strays: Some(0),
+            controlled: Arc::default(),
             last_heard: None,
             inject_failed: false,
         }
+    }
+
+    /// `true` while the peer controls this machine.
+    pub fn controlled(&self) -> Arc<AtomicBool> {
+        self.controlled.clone()
+    }
+
+    fn set_control(&mut self, control: Option<(u32, Edge)>) {
+        self.push = 0;
+        self.control = control;
+        self.controlled.store(control.is_some(), Ordering::SeqCst);
+    }
+
+    /// Forget what the peer did before.
+    fn reset_session(&mut self) {
+        self.set_control(None);
+        self.strays = Some(0);
     }
 
     /// Returns a message for the controlling machine, if there is something to say.
     pub fn handle(&mut self, msg: &Msg, new_session: bool, now: Instant) -> Option<Msg> {
         let mut reply = None;
         if new_session {
-            self.control = None;
+            self.reset_session();
             self.release_all("sender started");
         }
         if self.last_heard.replace(now).is_none() {
@@ -82,8 +109,9 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             Msg::Enter { y, seq, .. } => {
                 self.release_all("control entered");
                 tracing::info!("control entered this machine");
-                self.push = 0;
-                self.control = Edge::of(&self.screens.displays(), self.side).map(|e| (seq, e));
+                self.strays = None;
+                let edge = Edge::of(&self.screens.displays(), self.side);
+                self.set_control(edge.map(|e| (seq, e)));
                 match self.control {
                     Some((_, edge)) => {
                         let (x, y) = edge.point(y, 0);
@@ -93,7 +121,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 }
             }
             Msg::Leave { .. } => {
-                self.control = None;
+                self.set_control(None);
                 self.release_all("control left");
                 tracing::info!("control left this machine");
                 Ok(())
@@ -117,7 +145,9 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     /// Call after each injected motion. Returns the `Enter` that hands control back. It is
     /// repeated while the user keeps pushing, so losing one does not matter.
     fn pushed_over_the_edge(&mut self, dx: i32) -> Option<Msg> {
-        let (seq, edge) = self.control?;
+        let Some((seq, edge)) = self.control else {
+            return self.stray();
+        };
         let pos = self.injector.cursor_pos()?;
         let outward = edge.outward(dx);
         // A held button means a drag is going on.
@@ -134,13 +164,21 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         })
     }
 
+    /// The peer moves the cursor of a machine that it never entered. `Leave` with `seq` 0
+    /// tells it to take control back, because the way over the edge is unknown here.
+    fn stray(&mut self) -> Option<Msg> {
+        let strays = self.strays.as_mut()?;
+        *strays = strays.saturating_add(1);
+        (*strays > STRAY_LIMIT).then_some(Msg::Leave { seq: 0 })
+    }
+
     /// Release everything if the peer has gone silent.
     pub fn check_timeout(&mut self, now: Instant) {
         if let Some(t) = self.last_heard {
             let silent = now.duration_since(t);
             if silent > PEER_TIMEOUT {
                 self.last_heard = None;
-                self.control = None;
+                self.reset_session();
                 tracing::warn!(silent_ms = silent.as_millis() as u64, "peer lost");
                 self.release_all("peer lost");
             }
@@ -320,6 +358,29 @@ mod tests {
         assert_eq!(push(&mut r, 50), None);
         r.handle(&Msg::Leave { seq: 7 }, false, now);
         assert_eq!(push(&mut r, 50), None);
+    }
+
+    #[test]
+    fn a_restarted_receiver_hands_control_back() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let motion = Msg::Motion {
+            seq: 1,
+            dx: 1,
+            dy: 0,
+        };
+        for _ in 0..STRAY_LIMIT {
+            assert_eq!(r.handle(&motion, false, now), None);
+        }
+        assert_eq!(r.handle(&motion, false, now), Some(Msg::Leave { seq: 0 }));
+        // After a regular visit, late movements are nothing special.
+        let (x, y, mods, seq) = (0, 0, 0, 1);
+        r.handle(&Msg::Enter { x, y, mods, seq }, false, now);
+        assert!(r.controlled().load(Ordering::SeqCst));
+        r.handle(&Msg::Leave { seq }, false, now);
+        assert!(!r.controlled().load(Ordering::SeqCst));
+        for _ in 0..=STRAY_LIMIT {
+            assert_eq!(r.handle(&motion, false, now), None);
+        }
     }
 
     #[test]
