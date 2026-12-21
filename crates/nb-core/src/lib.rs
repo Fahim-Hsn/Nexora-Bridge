@@ -1,5 +1,6 @@
 //! The daemon's logic, independent of the OS. See docs/ARCHITECTURE.md, "Core daemon".
 
+pub mod config;
 pub mod held;
 pub mod layout;
 pub mod receiver;

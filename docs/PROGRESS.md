@@ -17,12 +17,12 @@ Current branch: feat/v0.2-keyboard
 - [x] [win] Capture the wheel, vertical and horizontal, only while the Mac is controlled
 - [x] [mac] Inject scrolling in `MacInjector::scroll`, natural scrolling respected — `scroll.rs`; checked through daemon and `fake-sender --scroll` with natural scrolling on (5 notches = 240 px, back to the start, whole and quarter notches); not yet tried with the setting off or with the real wheel
 - [x] [any] HID keymap tables (Windows scan code ↔ HID ↔ macOS kVK) with round-trip tests — `nb-protocol/src/keymap.rs`
-- [ ] [any] Modifier remap from config (default Ctrl→Cmd) — the default works (`nb-core/src/remap.rs`); a config file is still missing
+- [ ] [any] Modifier remap from config (default Ctrl→Cmd) — the default works (`nb-core/src/remap.rs`); `config.rs` reads `config.toml` (port, return hotkeys, remap) but the daemon does not use it yet
 - [x] [any] keystate tracking; `ReleaseAll` on Leave, disconnect, panic hook — `held.rs`, `KeySet`
 - [x] [win] Keyboard capture with WH_KEYBOARD_LL — real hooks tested on loopback with synthetic keys; also releases everything when Windows switches to the lock screen, Ctrl+Alt+Del or UAC (that part has unit tests only)
-- [x] [mac] Keyboard injection — `keyboard.rs`, `lock.rs`; checked by posting into a test window: letters, repeats, shortcuts, left/right modifiers, Cmd+click, Shift+scroll, Caps Lock, volume and mute; not yet with the real Windows keyboard
+- [x] [mac] Keyboard injection — `keyboard.rs`, `lock.rs`; checked by posting into a test window: letters, repeats, shortcuts, left/right modifiers, Cmd+click, Shift+scroll, Caps Lock, volume and mute; Fahim confirms it with the real Windows keyboard 2026-12-21
 - [x] [any] Return over the right edge of the Mac — the controlled side answers with `Enter`; tested on loopback, not yet on the real Mac
-- [ ] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout` — `capture.rs` is written, with `move_cursor`; checked with events posted by another process. Open: the real trackpad and keyboard, a real tap timeout, whether the mouse reconnects after `kill -9`, use from the daemon
+- [ ] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout` — `capture.rs` is written, with `move_cursor`; checked with events posted by another process. A forced tap timeout recovers by itself. Open: the real trackpad and keyboard, whether the mouse reconnects after `kill -9`, use from the daemon
 - [x] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll — `injector.rs`; exact cursor movement tested live, keys and clicks not yet with the real Mac
 - [ ] 🧑 One hour of real use both ways, zero stuck keys
 

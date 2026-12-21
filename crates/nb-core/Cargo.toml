@@ -16,6 +16,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 crossbeam-channel.workspace = true
 ctrlc.workspace = true
+serde = { workspace = true, features = ["std"] }
+toml.workspace = true
 nb-protocol.workspace = true
 nb-platform.workspace = true
 nb-net.workspace = true
