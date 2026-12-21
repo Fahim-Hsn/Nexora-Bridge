@@ -310,7 +310,10 @@ dependencies = [
 name = "nb-platform-win"
 version = "0.0.1"
 dependencies = [
+ "crossbeam-channel",
  "nb-platform",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]

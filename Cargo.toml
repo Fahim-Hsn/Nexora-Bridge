@@ -25,6 +25,7 @@ anyhow = "1"
 crossbeam-channel = "0.5"
 tracing = "0.1"
 core-graphics = "0.25"
+windows-sys = "0.61"
 ctrlc = { version = "3", features = ["termination"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
