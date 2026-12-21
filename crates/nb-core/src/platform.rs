@@ -18,7 +18,12 @@ pub fn injector() -> Result<Box<dyn InputInjector>> {
     Err(PlatformError::Unsupported)
 }
 
-// TODO(v0.1): WinCapture from nb-platform-win.
+#[cfg(windows)]
+pub fn capture() -> Result<Box<dyn InputCapture>> {
+    Ok(Box::new(nb_platform_win::WinCapture::new()))
+}
+
+#[cfg(not(windows))]
 pub fn capture() -> Result<Box<dyn InputCapture>> {
     Err(PlatformError::Unsupported)
 }
@@ -36,12 +41,20 @@ impl ScreenInfo for Screens {
         nb_platform_mac::MacScreens.cursor_pos()
     }
 
-    // TODO(v0.1): WinScreens from nb-platform-win.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fn displays(&self) -> Vec<Display> {
+        nb_platform_win::WinScreens.displays()
+    }
+    #[cfg(windows)]
+    fn cursor_pos(&self) -> (i32, i32) {
+        nb_platform_win::WinScreens.cursor_pos()
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn displays(&self) -> Vec<Display> {
         Vec::new()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn cursor_pos(&self) -> (i32, i32) {
         (0, 0)
     }

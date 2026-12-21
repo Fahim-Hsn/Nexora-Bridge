@@ -1,6 +1,7 @@
 //! nexora-bridge-daemon entry point.
 
 mod args;
+mod dry_run;
 mod platform;
 
 use std::net::{IpAddr, SocketAddr};
@@ -45,6 +46,7 @@ fn main() -> anyhow::Result<()> {
     match args.mode {
         Mode::Listen { allow, dry_run } => listen(allow, args.port, dry_run, &stop)?,
         Mode::Peer(ip) => control((ip, args.port).into(), &stop)?,
+        Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     tracing::info!("stopped");
     Ok(())

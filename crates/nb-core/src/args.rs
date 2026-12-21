@@ -9,6 +9,8 @@ Usage:
       --dry-run receives input without injecting it.
   nexora-bridge-daemon --peer <ip> [--port <n>]
       Control the computer at <ip>. Ctrl+Alt+Home returns control.
+  nexora-bridge-daemon --dry-run
+      Show what is captured on this computer without sending it. Keys are only counted.
 
 The default port is 47200 (UDP). v0.1 is not encrypted: use it on a trusted network.";
 
@@ -20,8 +22,13 @@ pub struct Args {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mode {
-    Listen { allow: IpAddr, dry_run: bool },
+    Listen {
+        allow: IpAddr,
+        dry_run: bool,
+    },
     Peer(IpAddr),
+    /// Capture and print, without a peer.
+    CaptureDryRun,
 }
 
 /// `Ok(None)` means the user asked for help.
@@ -51,9 +58,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             dry_run,
         },
         (false, Some(_)) if allow.is_some() || dry_run => {
-            return Err("--allow and --dry-run only work with --listen".into());
+            return Err("--peer does not take --allow or --dry-run".into());
         }
         (false, Some(peer)) => Mode::Peer(peer),
+        (false, None) if dry_run && allow.is_none() => Mode::CaptureDryRun,
         _ => return Err("choose either --listen or --peer <ip>".into()),
     };
     Ok(Some(Args { mode, port }))
@@ -83,6 +91,7 @@ mod tests {
         let a = p("--peer 10.0.0.2 --port 5000").unwrap().unwrap();
         assert_eq!(a.mode, Mode::Peer([10, 0, 0, 2].into()));
         assert_eq!(a.port, 5000);
+        assert_eq!(p("--dry-run").unwrap().unwrap().mode, Mode::CaptureDryRun);
         assert_eq!(p("--help"), Ok(None));
     }
 
@@ -94,6 +103,8 @@ mod tests {
             "--peer",
             "--peer mac.local",
             "--peer 10.0.0.2 --allow 10.0.0.3",
+            "--peer 10.0.0.2 --dry-run",
+            "--allow 10.0.0.3 --dry-run",
             "--listen --port 99999",
             "--wat",
         ] {
