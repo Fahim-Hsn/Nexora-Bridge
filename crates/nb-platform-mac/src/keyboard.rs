@@ -24,8 +24,10 @@ const SHIFT: u64 = CGEventFlags::CGEventFlagShift.bits();
 const CONTROL: u64 = CGEventFlags::CGEventFlagControl.bits();
 const OPTION: u64 = CGEventFlags::CGEventFlagAlternate.bits();
 const COMMAND: u64 = CGEventFlags::CGEventFlagCommand.bits();
+/// The bits that tell left from right.
+const DEVICE_MODIFIERS: u64 = 0x207F;
 /// Every flag that comes from a modifier key.
-const ALL_MODIFIERS: u64 = SHIFT | CONTROL | OPTION | COMMAND | 0x207F;
+const ALL_MODIFIERS: u64 = SHIFT | CONTROL | OPTION | COMMAND | DEVICE_MODIFIERS;
 
 /// Volume and mute, which are no ordinary keys: HID code and `NX_KEYTYPE_*`.
 const MEDIA: [(u16, i64); 3] = [(0x7F, 7), (0x80, 0), (0x81, 1)];
@@ -42,6 +44,13 @@ const FIELD_DATA2: u32 = 150;
 extern "C" {
     // The enum of the core-graphics crate has no value for SYSTEM_DEFINED.
     fn CGEventSetType(event: core_graphics::sys::CGEventRef, kind: u32);
+}
+
+/// Is this modifier key down, according to the raw flags of a flagsChanged event? `None`
+/// if it is no modifier key.
+pub fn modifier_is_down(hid: u16, flags: u64) -> Option<bool> {
+    let (_, bits) = MODIFIERS.iter().find(|(h, _)| *h == hid)?;
+    Some(flags & bits & DEVICE_MODIFIERS != 0)
 }
 
 /// Held keys, one bit per HID code.

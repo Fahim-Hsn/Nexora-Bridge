@@ -305,9 +305,11 @@ dependencies = [
  "core-foundation",
  "core-foundation-sys",
  "core-graphics",
+ "crossbeam-channel",
  "foreign-types",
  "nb-platform",
  "nb-protocol",
+ "tracing",
 ]
 
 [[package]]
