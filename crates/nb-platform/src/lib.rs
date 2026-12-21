@@ -19,7 +19,7 @@ pub type Result<T> = std::result::Result<T, PlatformError>;
 /// A raw input event from the capture thread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RawEvent {
-    /// Relative mouse delta (from Raw Input / event deltas).
+    /// Relative mouse delta.
     MouseDelta {
         dx: i32,
         dy: i32,
