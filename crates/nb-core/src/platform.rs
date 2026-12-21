@@ -14,7 +14,12 @@ pub fn injector() -> Result<Box<dyn InputInjector>> {
     Ok(Box::new(nb_platform_mac::MacInjector::new()?))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn injector() -> Result<Box<dyn InputInjector>> {
+    Ok(Box::new(nb_platform_win::WinInjector::new()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn injector() -> Result<Box<dyn InputInjector>> {
     Err(nb_platform::PlatformError::Unsupported)
 }

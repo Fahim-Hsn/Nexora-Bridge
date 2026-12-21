@@ -23,7 +23,7 @@ Current branch: feat/v0.2-keyboard
 - [ ] [mac] Keyboard injection
 - [x] [any] Return over the right edge of the Mac — the controlled side answers with `Enter`; tested on loopback, not yet on the real Mac
 - [ ] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout`
-- [ ] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll
+- [x] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll — `injector.rs`; exact cursor movement tested live, keys and clicks not yet with the real Mac
 - [ ] 🧑 One hour of real use both ways, zero stuck keys
 
 ## Waiting for Fahim
@@ -31,13 +31,13 @@ Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-macOS: test posting real keys, `MacCapture::move_cursor`, then check wheel, keyboard and edge return with Fahim. Windows: SendInput injection.
+macOS: test posting real keys, `MacCapture::move_cursor`, then check wheel, keyboard and edge return with Fahim. Windows: control in both directions from one daemon, then the config file.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
 - `docs/ARCHITECTURE.md` was missing from the folder; restored unchanged from the starter zip.
 - `.githooks/commit-msg` was missing; written from the rule in AGENT_PLAN.md section 2a.
 - Fahim's Windows PC has the MSYS2 Rust (`x86_64-pc-windows-gnu`), whose `dlltool` fails on paths with spaces. Before any cargo command there, in PowerShell: `$env:CARGO_TARGET_DIR = (New-Object -ComObject Scripting.FileSystemObject).GetFolder("$PWD\target").ShortPath` (create `target` first if it is missing). CI uses MSVC and is not affected.
-- Real grab check on Windows, moves the cursor: `cargo test -p nb-platform-win -- --ignored`.
+- Real grab check on Windows, moves the cursor: `cargo test -p nb-platform-win --lib -- --ignored --test-threads=1` (both tests move the same cursor).
 - 2026-12-21, real mouse, Windows (wired) to the real Mac: switching at the left edge works and Fahim reports that it works on the Mac; stopping the Mac daemon gave the mouse back (log: `PeerLost`). Still open: the panic hotkey (Fahim's keyboard has no Home key, so Ctrl+Alt+Esc was added), details on clicks, drag and speed, and latency: four latency-bench runs gave a round-trip p99 of 14.1, 11.4, 10.4 and 8.5 ms (p50 2.4 ms, no loss). Plain ping to the Mac is similar (p99 6.7 to 12.4 ms), so the delay is in the network.
 - 2026-12-21, second round with the real mouse (PC wired, Mac on 5 GHz Wi-Fi): Ctrl+Alt+Esc returned control 7 of 7 times (log); Fahim confirms click, double-click and right-click, the speed is right and nothing has stuttered so far. Drag was not reported. Scrolling does nothing, as planned (v0.2). Latency is still over the gate: round-trip p99 14.2, 14.5, 15.1, 10.0 and 21.3 ms, p50 2.4 to 3.3 ms, spikes near 100 ms in every run, no loss. Fahim decides whether to accept it or to test with the Mac on a cable.
