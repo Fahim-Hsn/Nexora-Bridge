@@ -1,0 +1,114 @@
+//! Command line. Two modes do not justify an argument parsing crate.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+pub const USAGE: &str = "\
+Usage:
+  nexora-bridge-daemon --listen [--allow <ip>] [--port <n>] [--dry-run]
+      Be controlled. Accepts input from <ip> only (default: this computer).
+      --dry-run receives input without injecting it.
+  nexora-bridge-daemon --peer <ip> [--port <n>]
+      Control the computer at <ip>. Ctrl+Alt+Home or Ctrl+Alt+Esc returns control.
+  nexora-bridge-daemon --dry-run
+      Show what is captured on this computer without sending it. Keys are only counted.
+
+The default port is 47200 (UDP). v0.1 is not encrypted: use it on a trusted network.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Args {
+    pub mode: Mode,
+    pub port: u16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mode {
+    Listen {
+        allow: IpAddr,
+        dry_run: bool,
+    },
+    Peer(IpAddr),
+    /// Capture and print, without a peer.
+    CaptureDryRun,
+}
+
+/// `Ok(None)` means the user asked for help.
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> {
+    let mut args = args.into_iter();
+    let (mut listen, mut dry_run) = (false, false);
+    let (mut allow, mut peer) = (None, None);
+    let mut port = nb_net::DEFAULT_PORT;
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--listen" => listen = true,
+            "--dry-run" => dry_run = true,
+            "--allow" => allow = Some(ip(&value()?)?),
+            "--peer" => peer = Some(ip(&value()?)?),
+            "--port" => {
+                let v = value()?;
+                port = v.parse().map_err(|_| format!("not a port: {v}"))?;
+            }
+            "--help" | "-h" => return Ok(None),
+            _ => return Err(format!("unknown argument: {arg}")),
+        }
+    }
+    let mode = match (listen, peer) {
+        (true, None) => Mode::Listen {
+            allow: allow.unwrap_or(Ipv4Addr::LOCALHOST.into()),
+            dry_run,
+        },
+        (false, Some(_)) if allow.is_some() || dry_run => {
+            return Err("--peer does not take --allow or --dry-run".into());
+        }
+        (false, Some(peer)) => Mode::Peer(peer),
+        (false, None) if dry_run && allow.is_none() => Mode::CaptureDryRun,
+        _ => return Err("choose either --listen or --peer <ip>".into()),
+    };
+    Ok(Some(Args { mode, port }))
+}
+
+fn ip(s: &str) -> Result<IpAddr, String> {
+    s.parse().map_err(|_| format!("not an IP address: {s}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Result<Option<Args>, String> {
+        parse(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(
+            p("--listen").unwrap().unwrap().mode,
+            Mode::Listen {
+                allow: Ipv4Addr::LOCALHOST.into(),
+                dry_run: false
+            }
+        );
+        let a = p("--peer 10.0.0.2 --port 5000").unwrap().unwrap();
+        assert_eq!(a.mode, Mode::Peer([10, 0, 0, 2].into()));
+        assert_eq!(a.port, 5000);
+        assert_eq!(p("--dry-run").unwrap().unwrap().mode, Mode::CaptureDryRun);
+        assert_eq!(p("--help"), Ok(None));
+    }
+
+    #[test]
+    fn mistakes_are_reported() {
+        for bad in [
+            "",
+            "--listen --peer 10.0.0.2",
+            "--peer",
+            "--peer mac.local",
+            "--peer 10.0.0.2 --allow 10.0.0.3",
+            "--peer 10.0.0.2 --dry-run",
+            "--allow 10.0.0.3 --dry-run",
+            "--listen --port 99999",
+            "--wat",
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+    }
+}

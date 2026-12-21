@@ -19,7 +19,7 @@ pub type Result<T> = std::result::Result<T, PlatformError>;
 /// A raw input event from the capture thread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RawEvent {
-    /// Relative mouse delta (from Raw Input / event deltas).
+    /// Relative mouse delta.
     MouseDelta {
         dx: i32,
         dy: i32,
@@ -58,6 +58,24 @@ pub trait InputInjector: Send {
     fn mouse_move_abs(&mut self, x: i32, y: i32) -> Result<()>;
     fn button(&mut self, btn: Button, down: bool) -> Result<()>;
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()>;
+}
+
+impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
+    fn key(&mut self, hid: u16, down: bool) -> Result<()> {
+        (**self).key(hid, down)
+    }
+    fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
+        (**self).mouse_move_rel(dx, dy)
+    }
+    fn mouse_move_abs(&mut self, x: i32, y: i32) -> Result<()> {
+        (**self).mouse_move_abs(x, y)
+    }
+    fn button(&mut self, btn: Button, down: bool) -> Result<()> {
+        (**self).button(btn, down)
+    }
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        (**self).scroll(dx, dy)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -4,6 +4,7 @@ description = "The daemon: router, edge logic, session state machine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "nexora-bridge-daemon"
@@ -14,6 +15,7 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 crossbeam-channel.workspace = true
+ctrlc.workspace = true
 nb-protocol.workspace = true
 nb-platform.workspace = true
 nb-net.workspace = true
