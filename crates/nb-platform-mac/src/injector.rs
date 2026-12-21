@@ -57,12 +57,14 @@ impl MacInjector {
         })
     }
 
+    fn is_idle(&self, now: Instant) -> bool {
+        self.last_event
+            .is_none_or(|t| now.duration_since(t) > RESYNC_AFTER)
+    }
+
     /// Allocates, but only on the first event after a pause.
     fn resync_if_idle(&mut self, now: Instant) {
-        let idle = self
-            .last_event
-            .is_none_or(|t| now.duration_since(t) > RESYNC_AFTER);
-        if idle {
+        if self.is_idle(now) {
             self.displays = MacScreens.displays();
             self.pos = cursor().unwrap_or(self.pos);
         }
@@ -182,8 +184,13 @@ impl InputInjector for MacInjector {
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
-        self.last_event?;
-        Some((self.pos.0.floor() as i32, self.pos.1.floor() as i32))
+        // After a pause the tracked position is as outdated as in `resync_if_idle`.
+        let (x, y) = if self.is_idle(Instant::now()) {
+            cursor()?
+        } else {
+            self.pos
+        };
+        Some((x.floor() as i32, y.floor() as i32))
     }
 }
 
@@ -252,12 +259,17 @@ mod tests {
     #[test]
     fn cursor_pos_is_the_tracked_position() {
         let mut i = injector();
-        assert_eq!(i.cursor_pos(), None);
-        i.last_event = Some(Instant::now());
-        i.pos = (1439.0, 20.9);
-        assert_eq!(i.cursor_pos(), Some((1439, 20)));
+        // Far away from any display, so it cannot be the real position by accident.
+        i.pos = (-90_000.0, 20.9);
+        assert_ne!(
+            i.cursor_pos(),
+            Some((-90_000, 20)),
+            "outdated after a pause"
+        );
+        i.last_event = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(i.cursor_pos(), Some((-90_000, 20)));
         let boxed: Box<dyn InputInjector> = Box::new(i);
-        assert_eq!(InputInjector::cursor_pos(&boxed), Some((1439, 20)));
+        assert_eq!(InputInjector::cursor_pos(&boxed), Some((-90_000, 20)));
     }
 
     #[test]
