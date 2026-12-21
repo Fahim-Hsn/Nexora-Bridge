@@ -14,6 +14,7 @@ use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
     CallbackResult, EventField,
 };
+use core_graphics::geometry::CGPoint;
 use crossbeam_channel::{bounded, Sender};
 use foreign_types::ForeignType;
 use nb_platform::{Button, InputCapture, Outbox, PlatformError, RawEvent, Result, Sent};
@@ -91,6 +92,13 @@ impl InputCapture for MacCapture {
 
     fn set_grab(&self, grab: bool) {
         self.shared.set_grab(grab);
+    }
+
+    /// Warping works while the mouse is disconnected from the cursor and posts no event.
+    /// macOS ignores the mouse for 0.25 s afterwards, unless it is connected again, which
+    /// `set_grab(false)` does right after this.
+    fn move_cursor(&self, x: i32, y: i32) {
+        let _ = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x.into(), y.into()));
     }
 
     fn stop(&mut self) {
@@ -376,7 +384,6 @@ mod tests {
     use super::*;
     use core_graphics::event::{CGMouseButton, ScrollEventUnit};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-    use core_graphics::geometry::CGPoint;
     use crossbeam_channel::Receiver;
 
     /// Events are built and handed over directly; no tap and no permission is needed.
