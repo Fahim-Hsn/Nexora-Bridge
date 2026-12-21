@@ -12,12 +12,14 @@ use crate::layout::{LeftEdge, NORM_MAX};
 /// Motion is added up for this long and sent as one packet.
 const COALESCE: Duration = Duration::from_millis(2);
 
-// USB HID usage codes of the panic hotkey, Ctrl+Alt+Home.
+// USB HID usage codes of the panic hotkeys: Ctrl+Alt+Home, and Ctrl+Alt+Esc for keyboards
+// without a Home key.
 const HID_LEFT_CTRL: u16 = 0xE0;
 const HID_LEFT_ALT: u16 = 0xE2;
 const HID_RIGHT_CTRL: u16 = 0xE4;
 const HID_RIGHT_ALT: u16 = 0xE6;
 const HID_HOME: u16 = 0x4A;
+const HID_ESCAPE: u16 = 0x29;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -167,7 +169,7 @@ impl Router {
             HID_RIGHT_CTRL => self.ctrl[1] = down,
             HID_LEFT_ALT => self.alt[0] = down,
             HID_RIGHT_ALT => self.alt[1] = down,
-            HID_HOME if down && self.ctrl != [false; 2] && self.alt != [false; 2] => {
+            HID_HOME | HID_ESCAPE if down && self.ctrl != [false; 2] && self.alt != [false; 2] => {
                 self.return_home(ReturnReason::PanicHotkey, out);
             }
             _ => {}
@@ -321,13 +323,13 @@ mod tests {
 
     #[test]
     fn panic_hotkey_returns_control_once() {
-        for (ctrl, alt) in [(0xE0, 0xE2), (0xE4, 0xE6)] {
+        for (ctrl, alt, key) in [(0xE0, 0xE2, HID_HOME), (0xE4, 0xE6, HID_ESCAPE)] {
             let mut r = Rig::remote();
             r.key(ctrl, true);
-            assert_eq!(r.key(HID_HOME, true), []);
+            assert_eq!(r.key(key, true), []);
             r.key(alt, true);
-            assert_eq!(r.key(HID_HOME, true), home_actions());
-            assert_eq!(r.key(HID_HOME, true), []);
+            assert_eq!(r.key(key, true), home_actions());
+            assert_eq!(r.key(key, true), []);
             // The remembered edge position is stale, so this must not switch.
             assert_eq!(r.delta(-5, 0), []);
         }

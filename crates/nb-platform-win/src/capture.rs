@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_HOME, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
+    VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, GetSystemMetrics, KillTimer, PeekMessageW, PostThreadMessageW,
@@ -317,7 +317,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-/// USB HID codes for the keys of Ctrl+Alt+Home. No other key leaves the hook in v0.1.
+/// USB HID codes for the keys of Ctrl+Alt+Home and Ctrl+Alt+Esc. No other key leaves the hook in v0.1.
 fn hotkey_hid(vk: u32) -> Option<u16> {
     Some(match u16::try_from(vk).ok()? {
         VK_LCONTROL => 0xE0,
@@ -325,6 +325,7 @@ fn hotkey_hid(vk: u32) -> Option<u16> {
         VK_RCONTROL => 0xE4,
         VK_RMENU => 0xE6,
         VK_HOME => 0x4A,
+        VK_ESCAPE => 0x29,
         _ => return None,
     })
 }
@@ -440,6 +441,12 @@ mod tests {
         assert!(!on_mouse(WM_RBUTTONUP, &info, true, (0, 0)));
         // The router sees all of them.
         assert_eq!(rx.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn only_hotkey_keys_leave_the_hook() {
+        let sent: Vec<u16> = (0..=0xFF).filter_map(hotkey_hid).collect();
+        assert_eq!(sent, [0x29, 0x4A, 0xE0, 0xE4, 0xE2, 0xE6]);
     }
 
     #[test]
