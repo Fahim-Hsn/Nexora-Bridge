@@ -4,7 +4,6 @@ pub mod config;
 pub mod held;
 pub mod layout;
 pub mod receiver;
-pub mod remap;
 pub mod router;
 pub mod sender;
 

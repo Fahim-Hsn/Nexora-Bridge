@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use nb_platform::{KeySet, RawEvent};
 use nb_protocol::Msg;
 
+use crate::config::Hotkey;
 use crate::held::Held;
 use crate::layout::Edge;
 
@@ -14,15 +15,6 @@ const COALESCE: Duration = Duration::from_millis(2);
 /// Where the cursor appears when it comes back over the edge. Right at the edge, a tremble
 /// would send it away again.
 const RETURN_INSET: i32 = 10;
-
-// USB HID usage codes of the panic hotkeys: Ctrl+Alt+Home, and Ctrl+Alt+Esc for keyboards
-// without a Home key.
-const HID_LEFT_CTRL: u16 = 0xE0;
-const HID_LEFT_ALT: u16 = 0xE2;
-const HID_RIGHT_CTRL: u16 = 0xE4;
-const HID_RIGHT_ALT: u16 = 0xE6;
-const HID_HOME: u16 = 0x4A;
-const HID_ESCAPE: u16 = 0x29;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -49,6 +41,8 @@ pub type Out<'a> = &'a mut dyn FnMut(Action);
 
 pub struct Router {
     edge: Option<Edge>,
+    /// Each of them returns control.
+    hotkeys: Vec<Hotkey>,
     remote: bool,
     peer_alive: bool,
     /// The peer controls this machine.
@@ -68,9 +62,10 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new(edge: Option<Edge>) -> Self {
+    pub fn new(edge: Option<Edge>, hotkeys: Vec<Hotkey>) -> Self {
         Self {
             edge,
+            hotkeys,
             remote: false,
             peer_alive: false,
             controlled: false,
@@ -221,12 +216,8 @@ impl Router {
             self.keys.remove(hid);
             false
         };
-        let held = |a, b| self.keys.contains(a) || self.keys.contains(b);
-        if down
-            && matches!(hid, HID_HOME | HID_ESCAPE)
-            && held(HID_LEFT_CTRL, HID_RIGHT_CTRL)
-            && held(HID_LEFT_ALT, HID_RIGHT_ALT)
-        {
+        let is_held = |k| self.keys.contains(k);
+        if down && self.hotkeys.iter().any(|h| h.is_completed_by(hid, is_held)) {
             self.return_home(ReturnReason::PanicHotkey, out);
             return;
         }
@@ -269,8 +260,13 @@ fn clamp_i16(v: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::layout::{tests::display, Side, NORM_MAX};
     use nb_protocol::Button;
+
+    const HID_LEFT_CTRL: u16 = 0xE0;
+    const HID_HOME: u16 = 0x4A;
+    const HID_ESCAPE: u16 = 0x29;
 
     struct Rig {
         router: Router,
@@ -279,7 +275,8 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
-            let mut router = Router::new(Edge::of(&[display(0, 0, 1920, 1080)], Side::Left));
+            let edge = Edge::of(&[display(0, 0, 1920, 1080)], Side::Left);
+            let mut router = Router::new(edge, Config::default().return_hotkeys);
             router.set_peer_alive(true, &mut |_| {});
             Self {
                 router,
@@ -415,6 +412,18 @@ mod tests {
             // The remembered edge position is stale, so this must not switch.
             assert_eq!(r.delta(-5, 0), []);
         }
+    }
+
+    #[test]
+    fn the_return_hotkey_can_be_changed() {
+        let mut r = Rig::remote();
+        let config = Config::parse("return_hotkeys = [\"Ctrl+F12\"]").unwrap();
+        r.router.hotkeys = config.return_hotkeys;
+        r.key(HID_LEFT_CTRL, true);
+        r.key(0xE2, true);
+        r.key(HID_HOME, true);
+        assert!(r.router.is_remote());
+        assert_eq!(r.key(0x45, true), home_actions());
     }
 
     #[test]
