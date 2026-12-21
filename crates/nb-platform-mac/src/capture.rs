@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
     CallbackResult, EventField,
 };
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use crossbeam_channel::{bounded, Sender};
 use foreign_types::ForeignType;
@@ -31,6 +32,7 @@ const IDLE: Duration = Duration::from_secs(1);
 extern "C" {
     // The core-graphics crate drops the bits that tell left from right.
     fn CGEventGetFlags(event: core_graphics::sys::CGEventRef) -> u64;
+    fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
 }
 
@@ -48,18 +50,66 @@ pub struct MacCapture {
 struct Shared {
     /// Swallow local input?
     grab: AtomicBool,
+    /// Where the cursor stays during a grab, see [`pack`].
+    park: AtomicU64,
+    /// The next local movement may contain the length of a jump.
+    jumped: AtomicBool,
     stop: AtomicBool,
 }
 
 impl Shared {
-    /// While grabbed, the mouse is disconnected from the cursor. Swallowing the events is
-    /// not enough, because the cursor moves before a tap sees them. macOS connects it
-    /// again when the process ends.
     fn set_grab(&self, grab: bool) {
-        if self.grab.swap(grab, Ordering::SeqCst) != grab {
-            let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(!grab);
+        if grab && !self.grab.load(Ordering::SeqCst) {
+            if let Some((x, y)) = cursor_pos() {
+                self.park.store(pack(x, y), Ordering::SeqCst);
+            }
+        }
+        self.grab.store(grab, Ordering::SeqCst);
+    }
+
+    fn move_cursor(&self, x: i32, y: i32) {
+        // In this order, or `hold_cursor` could undo the move.
+        self.park.store(pack(x, y), Ordering::SeqCst);
+        self.jumped.store(true, Ordering::SeqCst);
+        warp(x, y);
+    }
+
+    /// Undo a movement of the cursor during a grab. Swallowing the event is not enough,
+    /// because the cursor moves before a tap sees it, and
+    /// `CGAssociateMouseAndMouseCursorPosition` works only for the app in the foreground.
+    fn hold_cursor(&self) {
+        let mut park = self.park.load(Ordering::SeqCst);
+        loop {
+            let (x, y) = unpack(park);
+            warp(x, y);
+            // `move_cursor` may have run on the router thread in the meantime.
+            let now = self.park.load(Ordering::SeqCst);
+            if now == park {
+                return;
+            }
+            park = now;
         }
     }
+}
+
+fn cursor_pos() -> Option<(i32, i32)> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;
+    let at = CGEvent::new(source).ok()?.location();
+    Some((at.x.floor() as i32, at.y.floor() as i32))
+}
+
+/// Posts no event.
+fn warp(x: i32, y: i32) {
+    let _ = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x.into(), y.into()));
+}
+
+/// A position in one atomic value.
+fn pack(x: i32, y: i32) -> u64 {
+    u64::from(x as u32) << 32 | u64::from(y as u32)
+}
+
+fn unpack(at: u64) -> (i32, i32) {
+    ((at >> 32) as i32, at as i32)
 }
 
 impl MacCapture {
@@ -94,11 +144,8 @@ impl InputCapture for MacCapture {
         self.shared.set_grab(grab);
     }
 
-    /// Warping works while the mouse is disconnected from the cursor and posts no event.
-    /// macOS ignores the mouse for 0.25 s afterwards, unless it is connected again, which
-    /// `set_grab(false)` does right after this.
     fn move_cursor(&self, x: i32, y: i32) {
-        let _ = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x.into(), y.into()));
+        self.shared.move_cursor(x, y);
     }
 
     fn stop(&mut self) {
@@ -122,6 +169,11 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
     // Every input event of the whole system waits for this thread.
     // SAFETY: only changes the calling thread; the class is a constant of the API.
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+
+    // By default macOS ignores the mouse for 0.25 s after each warp. Deprecated, but the
+    // replacement applies to one event source, and a warp has none.
+    // SAFETY: only changes a setting of this process.
+    unsafe { CGSetLocalEventsSuppressionInterval(0.0) };
 
     let state = State::new(tx, shared);
     // SAFETY: the tap borrows `state`, which is declared before it and so outlives it. The
@@ -226,6 +278,9 @@ impl State {
             return CallbackResult::Keep;
         }
         if self.on_event(kind, event) {
+            if is_motion(kind) {
+                self.shared.hold_cursor();
+            }
             CallbackResult::Drop
         } else {
             CallbackResult::Keep
@@ -237,14 +292,15 @@ impl State {
         let grab = self.shared.grab.load(Ordering::SeqCst);
         let field = |f| event.get_integer_value_field(f);
         match kind {
-            CGEventType::MouseMoved
-            | CGEventType::LeftMouseDragged
-            | CGEventType::RightMouseDragged
-            | CGEventType::OtherMouseDragged => {
+            _ if is_motion(kind) => {
                 if !grab {
                     let at = event.location();
                     let (x, y) = (at.x.floor() as i32, at.y.floor() as i32);
                     self.emit(RawEvent::MousePos { x, y });
+                    // It could look like a push against the edge.
+                    if self.shared.jumped.swap(false, Ordering::SeqCst) {
+                        return false;
+                    }
                 }
                 let dx = field(EventField::MOUSE_EVENT_DELTA_X) as i32;
                 let dy = field(EventField::MOUSE_EVENT_DELTA_Y) as i32;
@@ -339,6 +395,16 @@ impl State {
     }
 }
 
+fn is_motion(kind: CGEventType) -> bool {
+    matches!(
+        kind,
+        CGEventType::MouseMoved
+            | CGEventType::LeftMouseDragged
+            | CGEventType::RightMouseDragged
+            | CGEventType::OtherMouseDragged
+    )
+}
+
 /// Pixels to 1/120 notch, keeping the remainder.
 fn wheel_units(rest: &mut i64, pixels: i64) -> i64 {
     let total = *rest + pixels * NOTCH;
@@ -383,7 +449,6 @@ fn button(kind: CGEventType, number: i64) -> Option<(Button, bool)> {
 mod tests {
     use super::*;
     use core_graphics::event::{CGMouseButton, ScrollEventUnit};
-    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use crossbeam_channel::Receiver;
 
     /// Events are built and handed over directly; no tap and no permission is needed.
@@ -396,7 +461,6 @@ mod tests {
         fn new(grab: bool) -> Self {
             let (tx, rx) = bounded(16);
             let shared = Arc::new(Shared::default());
-            // Not `set_grab`, which would freeze the real cursor.
             shared.grab.store(grab, Ordering::SeqCst);
             let state = State::new(tx, shared);
             Self { state, rx }
@@ -445,6 +509,26 @@ mod tests {
         assert_eq!(r.feed(&moved(3, -4)), (vec![pos, delta], false));
         r.grab(true);
         assert_eq!(r.feed(&moved(3, -4)), (vec![delta], true));
+    }
+
+    #[test]
+    fn the_jump_of_a_return_is_not_a_movement() {
+        let r = Rig::new(true);
+        r.state.shared.jumped.store(true, Ordering::SeqCst);
+        let delta = RawEvent::MouseDelta { dx: 900, dy: 0 };
+        let pos = RawEvent::MousePos { x: 100, y: 50 };
+        // The grab ends a moment after the jump; a movement in between still counts.
+        assert_eq!(r.feed(&moved(900, 0)), (vec![delta], true));
+        r.grab(false);
+        assert_eq!(r.feed(&moved(900, 0)), (vec![pos], false));
+        assert_eq!(r.feed(&moved(900, 0)), (vec![pos, delta], false));
+    }
+
+    #[test]
+    fn positions_left_of_the_main_display_survive_packing() {
+        for (x, y) in [(0, 0), (-1920, 1079), (1439, -900), (i32::MIN, i32::MAX)] {
+            assert_eq!(unpack(pack(x, y)), (x, y));
+        }
     }
 
     #[test]
