@@ -1,46 +1,42 @@
-//! Mouse capture: low-level hooks for position, buttons and swallowing, Raw Input for
-//! relative motion.
+//! Mouse capture with low-level hooks.
 //!
 //! Everything runs on one thread with a message loop. Windows runs the hook callbacks on
-//! that thread too, while it waits for messages. For one movement the hook runs before
-//! `WM_INPUT` arrives, and Raw Input keeps arriving when the hook swallows the movement.
+//! that thread too, while it waits for messages.
+//!
+//! Relative motion is the proposed position minus the current one. Raw Input would be the
+//! obvious source, but it reaches background processes many milliseconds late (see
+//! docs/DECISIONS.md).
 
 use std::cell::{Cell, RefCell};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Sender};
-use nb_platform::{Button, InputCapture, PlatformError, RawEvent, Result};
-use windows_sys::w;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use nb_platform::{Button, InputCapture, PlatformError, RawEvent, Result, ScreenInfo};
+use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_HOME, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
 };
-use windows_sys::Win32::UI::Input::{
-    GetRawInputData, RegisterRawInputDevices, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
-    RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, PostThreadMessageW, SetCursorPos, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, HC_ACTION, HHOOK, HOOKPROC, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOWS_HOOK_ID, WM_APP, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
+    CallNextHookEx, GetMessageW, GetSystemMetrics, KillTimer, PeekMessageW, PostThreadMessageW,
+    SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, HOOKPROC,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN,
+    SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
 };
 
 use crate::outbox::{Outbox, Sent};
-use crate::screens::use_physical_pixels;
+use crate::screens::{use_physical_pixels, WinScreens};
 
 /// Thread message: a grab has started.
 const WM_GRABBED: u32 = WM_APP;
-const RETRY_TIMER: usize = 1;
 const RETRY_MS: u32 = 10;
 
 /// Swallow local mouse input? Static because hook callbacks get no user data. A crash ends
@@ -52,9 +48,11 @@ thread_local! {
     // Hook callbacks get no user data, so what they need lives here, on their thread.
     // Do not hold the borrow across a Windows call: it could run a hook.
     static OUTBOX: RefCell<Option<Outbox>> = const { RefCell::new(None) };
-    static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
+    /// Id of the timer that retries a full channel, 0 before its first use.
+    static RETRY_TIMER: Cell<usize> = const { Cell::new(0) };
     static SWALLOWED: Cell<Swallowed> = const { Cell::new(Swallowed(0)) };
-    static MOVE_INJECTED: Cell<bool> = const { Cell::new(false) };
+    /// `GetTickCount` when the cursor was last moved to the center.
+    static CENTERED_AT: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 /// Mouse capture, plus the keys of the panic hotkey. The keyboard itself stays local.
@@ -141,7 +139,6 @@ impl Drop for Running {
 struct Session {
     _mouse: Hook,
     _keyboard: Hook,
-    _window: Window,
     _timer: TimerResolution,
 }
 
@@ -151,42 +148,26 @@ impl Session {
         // Every mouse event of the whole system waits for this thread.
         // SAFETY: the pseudo handle of the current thread is always valid.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        let window = Window::new()?;
-        window.register_raw_mouse()?;
-        WINDOW.set(window.0);
+        // Create the message queue before anyone posts to this thread.
+        // SAFETY: the message is valid to write to.
+        unsafe { PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE) };
         OUTBOX.set(Some(Outbox::new(tx)));
         Ok(Self {
             _mouse: Hook::install(WH_MOUSE_LL, Some(mouse_hook), "mouse hook")?,
             _keyboard: Hook::install(WH_KEYBOARD_LL, Some(keyboard_hook), "keyboard hook")?,
-            _window: window,
             _timer: TimerResolution::one_ms(),
         })
     }
 
     fn run(self) {
-        let mut absolute_logged = false;
         let mut msg = MSG::default();
         // SAFETY: `msg` is valid to write to. 0 is WM_QUIT, -1 an error.
         while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
             match msg.message {
-                WM_INPUT => match read_motion(msg.lParam) {
-                    Some(Motion::Relative(dx, dy)) => emit(RawEvent::MouseDelta { dx, dy }),
-                    Some(Motion::Absolute) if !absolute_logged => {
-                        absolute_logged = true;
-                        tracing::warn!(
-                            "ignoring a pointer that reports absolute positions \
-                             (tablet, remote desktop or virtual machine)"
-                        );
-                    }
-                    _ => {}
-                },
                 WM_GRABBED => center_cursor(),
                 WM_TIMER => retry(),
                 _ => {}
             }
-            // Raw Input needs the default handling to free its data.
-            // SAFETY: `msg` was filled in by GetMessageW.
-            unsafe { DispatchMessageW(&msg) };
         }
     }
 }
@@ -197,12 +178,14 @@ impl Session {
 /// No `ClipCursor` here: a clip outlives a killed process and would lock the user out.
 fn center_cursor() {
     // SAFETY: these calls have no preconditions.
-    unsafe {
+    let now = unsafe {
         SetCursorPos(
             GetSystemMetrics(SM_CXSCREEN) / 2,
             GetSystemMetrics(SM_CYSCREEN) / 2,
         );
-    }
+        GetTickCount()
+    };
+    CENTERED_AT.set(Some(now));
 }
 
 /// Hand an event to the router without blocking.
@@ -210,8 +193,11 @@ fn emit(event: RawEvent) {
     let sent = OUTBOX.with_borrow_mut(|o| o.as_mut().map_or(Sent::Closed, |o| o.push(event)));
     match sent {
         Sent::Done => {}
-        // SAFETY: the window belongs to this thread. Setting the timer again restarts it.
-        Sent::Waiting => drop(unsafe { SetTimer(WINDOW.get(), RETRY_TIMER, RETRY_MS, None) }),
+        Sent::Waiting => {
+            // SAFETY: a thread timer without a callback. An existing one is restarted.
+            let id = unsafe { SetTimer(null_mut(), RETRY_TIMER.get(), RETRY_MS, None) };
+            RETRY_TIMER.set(id);
+        }
         // Nobody can end the grab any more, so do not lock the user out.
         Sent::Closed => GRAB.store(false, Ordering::SeqCst),
     }
@@ -220,8 +206,8 @@ fn emit(event: RawEvent) {
 fn retry() {
     let sent = OUTBOX.with_borrow_mut(|o| o.as_mut().map_or(Sent::Closed, Outbox::flush));
     if sent != Sent::Waiting {
-        // SAFETY: the window belongs to this thread.
-        unsafe { KillTimer(WINDOW.get(), RETRY_TIMER) };
+        // SAFETY: only affects a timer of this thread.
+        unsafe { KillTimer(null_mut(), RETRY_TIMER.get()) };
     }
 }
 
@@ -229,7 +215,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, `lparam` points to a MSLLHOOKSTRUCT during this call.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if on_mouse(wparam as u32, info, GRAB.load(Ordering::SeqCst)) {
+        let grab = GRAB.load(Ordering::SeqCst);
+        if on_mouse(wparam as u32, info, grab, WinScreens.cursor_pos()) {
             return 1;
         }
     }
@@ -237,19 +224,22 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-/// Returns `true` if this machine must not see the event.
-fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool) -> bool {
-    let injected = info.flags & LLMHF_INJECTED != 0;
-    if message == WM_MOUSEMOVE {
-        MOVE_INJECTED.set(injected);
-    }
-    if injected {
+/// `cursor` is where the cursor is before the event. Returns `true` if this machine must not
+/// see the event.
+fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32)) -> bool {
+    if info.flags & LLMHF_INJECTED != 0 {
         return false;
     }
     if message == WM_MOUSEMOVE {
+        let (x, y) = (info.pt.x, info.pt.y);
         if !grab {
-            let (x, y) = (info.pt.x, info.pt.y);
             emit(RawEvent::MousePos { x, y });
+        } else if is_stale(info.time) {
+            return true;
+        }
+        let (dx, dy) = (x - cursor.0, y - cursor.1);
+        if (dx, dy) != (0, 0) {
+            emit(RawEvent::MouseDelta { dx, dy });
         }
         return grab;
     }
@@ -261,6 +251,15 @@ fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool) -> bool {
     SWALLOWED.set(swallowed);
     emit(RawEvent::Button { btn, down });
     swallow
+}
+
+/// Was the movement measured before the cursor went to the center? Then its position does not
+/// match the cursor any more and would look like a jump across half the screen.
+fn is_stale(time: u32) -> bool {
+    // The clock ticks every 16 ms, so equal counts as before. The difference is signed because the clock wraps.
+    CENTERED_AT
+        .get()
+        .is_some_and(|t| time.wrapping_sub(t) as i32 <= 0)
 }
 
 fn button(message: u32, data: u32) -> Option<(Button, bool)> {
@@ -330,42 +329,6 @@ fn hotkey_hid(vk: u32) -> Option<u16> {
     })
 }
 
-enum Motion {
-    Relative(i32, i32),
-    Absolute,
-}
-
-/// Read the motion of a `WM_INPUT` message.
-fn read_motion(handle: LPARAM) -> Option<Motion> {
-    let mut raw = RAWINPUT::default();
-    let mut size = size_of::<RAWINPUT>() as u32;
-    // SAFETY: `raw` is writable for `size` bytes and the header size is the real one.
-    let read = unsafe {
-        GetRawInputData(
-            handle as _,
-            RID_INPUT,
-            (&raw mut raw).cast(),
-            &mut size,
-            size_of::<RAWINPUTHEADER>() as u32,
-        )
-    };
-    if read == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE {
-        return None;
-    }
-    // Injected input has no device, but neither has a precision touchpad. The hook has
-    // already seen this movement and knows which one it is.
-    if raw.header.hDevice.is_null() && MOVE_INJECTED.get() {
-        return None;
-    }
-    // SAFETY: `dwType` says that the union holds a mouse event.
-    let mouse = unsafe { raw.data.mouse };
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
-        return Some(Motion::Absolute);
-    }
-    // Buttons and the wheel come as events without motion.
-    ((mouse.lLastX, mouse.lLastY) != (0, 0)).then_some(Motion::Relative(mouse.lLastX, mouse.lLastY))
-}
-
 fn last_error(what: &str) -> PlatformError {
     PlatformError::Os(format!("{what}: {}", std::io::Error::last_os_error()))
 }
@@ -388,58 +351,6 @@ impl Drop for Hook {
     fn drop(&mut self) {
         // SAFETY: the handle came from SetWindowsHookExW and is released once.
         unsafe { UnhookWindowsHookEx(self.0) };
-    }
-}
-
-/// Invisible window that receives `WM_INPUT`.
-struct Window(HWND);
-
-impl Window {
-    fn new() -> Result<Self> {
-        // SAFETY: "STATIC" is a built-in class, the strings are constants, and all other
-        // pointers may be null for a message-only window.
-        let window = unsafe {
-            CreateWindowExW(
-                0,
-                w!("STATIC"),
-                w!("nexora-bridge-capture"),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                null_mut(),
-                null(),
-            )
-        };
-        if window.is_null() {
-            return Err(last_error("capture window"));
-        }
-        Ok(Self(window))
-    }
-
-    fn register_raw_mouse(&self) -> Result<()> {
-        let mouse = RAWINPUTDEVICE {
-            usUsagePage: 0x01, // Generic desktop
-            usUsage: 0x02,     // Mouse
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: self.0,
-        };
-        // SAFETY: one valid element with its real size.
-        let ok = unsafe { RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) };
-        if ok == 0 {
-            return Err(last_error("Raw Input"));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        // SAFETY: created by this thread and destroyed once. Ends Raw Input as well.
-        unsafe { DestroyWindow(self.0) };
     }
 }
 
@@ -480,12 +391,31 @@ mod tests {
     }
 
     #[test]
-    fn position_is_reported_only_while_local() {
+    fn local_moves_report_position_then_motion() {
         let rx = connect();
-        assert!(!on_mouse(WM_MOUSEMOVE, &at(-2, 5), false));
+        // Pushing against the left edge: the proposed position is past it.
+        assert!(!on_mouse(WM_MOUSEMOVE, &at(-2, 5), false, (0, 4)));
         assert_eq!(rx.try_recv(), Ok(RawEvent::MousePos { x: -2, y: 5 }));
-        assert!(on_mouse(WM_MOUSEMOVE, &at(1, 1), true));
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv(), Ok(RawEvent::MouseDelta { dx: -2, dy: 1 }));
+    }
+
+    #[test]
+    fn grabbed_moves_report_motion_unless_they_are_stale() {
+        let rx = connect();
+        let mut info = at(103, 99);
+        assert!(on_mouse(WM_MOUSEMOVE, &info, true, (100, 100)));
+        assert_eq!(rx.try_recv(), Ok(RawEvent::MouseDelta { dx: 3, dy: -1 }));
+
+        // Measured before the cursor was moved to the center, also when the clock wraps.
+        CENTERED_AT.set(Some(5));
+        for time in [5, u32::MAX] {
+            info.time = time;
+            assert!(on_mouse(WM_MOUSEMOVE, &info, true, (1280, 720)));
+            assert!(rx.try_recv().is_err());
+        }
+        info.time = 6;
+        assert!(on_mouse(WM_MOUSEMOVE, &info, true, (100, 100)));
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]
@@ -494,9 +424,8 @@ mod tests {
         let mut info = at(1, 1);
         info.flags = LLMHF_INJECTED;
         for message in [WM_MOUSEMOVE, WM_LBUTTONDOWN] {
-            assert!(!on_mouse(message, &info, true));
+            assert!(!on_mouse(message, &info, true, (0, 0)));
         }
-        assert!(MOVE_INJECTED.get());
         assert!(rx.try_recv().is_err());
     }
 
@@ -505,10 +434,10 @@ mod tests {
         let rx = connect();
         let info = at(0, 0);
         // Pressed while remote, released after control came back, and the other way round.
-        assert!(on_mouse(WM_RBUTTONDOWN, &info, true));
-        assert!(on_mouse(WM_RBUTTONUP, &info, false));
-        assert!(!on_mouse(WM_RBUTTONDOWN, &info, false));
-        assert!(!on_mouse(WM_RBUTTONUP, &info, true));
+        assert!(on_mouse(WM_RBUTTONDOWN, &info, true, (0, 0)));
+        assert!(on_mouse(WM_RBUTTONUP, &info, false, (0, 0)));
+        assert!(!on_mouse(WM_RBUTTONDOWN, &info, false, (0, 0)));
+        assert!(!on_mouse(WM_RBUTTONUP, &info, true, (0, 0)));
         // The router sees all of them.
         assert_eq!(rx.try_iter().count(), 4);
     }
@@ -526,16 +455,13 @@ mod tests {
     fn a_missing_router_ends_the_grab() {
         drop(connect());
         GRAB.store(true, Ordering::SeqCst);
-        on_mouse(WM_LBUTTONDOWN, &at(0, 0), true);
+        on_mouse(WM_LBUTTONDOWN, &at(0, 0), true, (0, 0));
         assert!(!GRAB.load(Ordering::SeqCst));
     }
 
     #[test]
     #[ignore = "moves the real cursor; run by hand"]
     fn grab_centers_the_cursor() {
-        use crate::WinScreens;
-        use nb_platform::ScreenInfo;
-
         let before = WinScreens.cursor_pos();
         let (tx, _rx) = bounded(16);
         let mut capture = WinCapture::new();

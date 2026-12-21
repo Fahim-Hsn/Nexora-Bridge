@@ -8,7 +8,7 @@ Current branch: feat/v0.1-mouse
 - [x] [any] nb-core: --listen and --peer modes, router with left-edge switch + Ctrl+Alt+Home panic, motion coalescing — `crates/nb-core`; loopback end-to-end test with a fake platform
 - [x] [any] tools/fake-sender: circle motion + click to localhost — also `--clicks <n>` and `--drag`
 - [x] [any] tools/latency-bench: p50/p99 round-trip — dry-run on loopback (debug build): p50 0.16 ms, p99 0.52 ms, 0 of 2000 lost
-- [x] [win] nb-platform-win: InputCapture (WH_MOUSE_LL + Raw Input), grab, cursor centring, ignore injected, DPI aware — `crates/nb-platform-win`; no `ClipCursor`, see DECISIONS; `--dry-run` prints captured input; release daemon uses 9 MB RAM
+- [x] [win] nb-platform-win: InputCapture (WH_MOUSE_LL + Raw Input), grab, cursor centring, ignore injected, DPI aware — `crates/nb-platform-win`; no `ClipCursor` and no Raw Input (it arrives up to 60 ms late), see DECISIONS; `--dry-run` prints captured input; release daemon uses 9 MB RAM
 - [x] 🧑 Mac cursor moves/clicks from fake-sender — confirmed by Fahim 2026-12-21 (circle, double-click, drag); loopback latency with real injection p99 0.468 ms
 - [ ] 🧑 Windows → Mac works, panic hotkey returns, latency p99 < 10 ms
 
@@ -27,6 +27,7 @@ Not in v0.1: the way back over the edge, the wheel (it does nothing while the mo
 Record the result above. If it passed, Fahim merges the PR `v0.1: one-way mouse`; then start v0.2 on `feat/v0.2-keyboard`.
 
 ## Notes
+- 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
 - `docs/ARCHITECTURE.md` was missing from the folder; restored unchanged from the starter zip.
 - `.githooks/commit-msg` was missing; written from the rule in AGENT_PLAN.md section 2a.
 - Fahim's Windows PC has the MSYS2 Rust (`x86_64-pc-windows-gnu`), whose `dlltool` fails on paths with spaces. Before any cargo command there, in PowerShell: `$env:CARGO_TARGET_DIR = (New-Object -ComObject Scripting.FileSystemObject).GetFolder("$PWD\target").ShortPath` (create `target` first if it is missing). CI uses MSVC and is not affected.
