@@ -3,6 +3,8 @@
 
 mod clicks;
 mod injector;
+mod keyboard;
+mod lock;
 mod screens;
 mod scroll;
 

@@ -305,7 +305,9 @@ dependencies = [
  "core-foundation",
  "core-foundation-sys",
  "core-graphics",
+ "foreign-types",
  "nb-platform",
+ "nb-protocol",
 ]
 
 [[package]]

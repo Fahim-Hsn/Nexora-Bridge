@@ -1,4 +1,4 @@
-//! Mouse and wheel injection with `CGEventPost`.
+//! Mouse, wheel and keyboard injection with `CGEventPost`.
 
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,8 @@ use core_graphics::geometry::CGPoint;
 use nb_platform::{Button, Display, InputInjector, PlatformError, Result, ScreenInfo};
 
 use crate::clicks::ClickCounter;
+use crate::keyboard::{Keyboard, HID_CAPS_LOCK};
+use crate::lock::toggle_caps_lock;
 use crate::screens::{clamp, cursor, MacScreens};
 use crate::scroll::Wheel;
 
@@ -27,6 +29,7 @@ pub struct MacInjector {
     held: [Option<Button>; 5],
     clicks: ClickCounter,
     wheel: Wheel,
+    keyboard: Keyboard,
 }
 
 // SAFETY: `CGEventSource` is a reference-counted CoreFoundation object whose reference
@@ -50,6 +53,7 @@ impl MacInjector {
             held: [None; 5],
             clicks: ClickCounter::default(),
             wheel: Wheel::default(),
+            keyboard: Keyboard::default(),
         })
     }
 
@@ -95,6 +99,7 @@ impl MacInjector {
         let event = CGEvent::new_mouse_event(self.source.clone(), kind, at, cg_button)
             .map_err(|()| PlatformError::Os("CGEventCreateMouseEvent".into()))?;
         event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+        self.keyboard.add_modifiers(&event);
         Ok(event)
     }
 
@@ -113,8 +118,19 @@ impl MacInjector {
 }
 
 impl InputInjector for MacInjector {
-    fn key(&mut self, _hid: u16, _down: bool) -> Result<()> {
-        Err(PlatformError::Unsupported) // v0.2
+    fn key(&mut self, hid: u16, down: bool) -> Result<()> {
+        let was_held = self.keyboard.set(hid, down);
+        if hid == HID_CAPS_LOCK {
+            if down && !was_held && !toggle_caps_lock() {
+                return Err(PlatformError::Os("IOHIDSetModifierLockState".into()));
+            }
+            return Ok(());
+        }
+        let repeat = down && was_held;
+        if let Some(event) = self.keyboard.event(&self.source, hid, down, repeat)? {
+            event.post(CGEventTapLocation::HID);
+        }
+        Ok(())
     }
 
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -160,6 +176,7 @@ impl InputInjector for MacInjector {
         )
         .map_err(|()| PlatformError::Os("CGEventCreateScrollWheelEvent2".into()))?;
         event.set_location(CGPoint::new(self.pos.0, self.pos.1));
+        self.keyboard.add_modifiers(&event);
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -210,6 +227,7 @@ mod tests {
             held: [None; 5],
             clicks: ClickCounter::default(),
             wheel: Wheel::default(),
+            keyboard: Keyboard::default(),
         }
     }
 
