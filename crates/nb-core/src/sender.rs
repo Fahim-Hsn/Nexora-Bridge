@@ -17,12 +17,14 @@ use crate::{HEARTBEAT, PEER_TIMEOUT};
 /// Size of the capture → router channel.
 pub const CHANNEL_CAPACITY: usize = 1024;
 
-/// Route captured events to the peer until `stop` is set.
+/// Route captured events to the peer until `stop` is set. `controlled` tells whether the peer
+/// controls this machine right now, see `Receiver::controlled`.
 pub fn run(
     net: &mut UdpSender,
     capture: &dyn InputCapture,
     events: &Receiver<RawEvent>,
     router: &mut Router,
+    controlled: &AtomicBool,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let start = Instant::now();
@@ -57,9 +59,23 @@ pub fn run(
             router.peer_edge(y, seq, &mut |a| perform(a, net, capture));
         }
 
+        if heartbeat.take_peer_restarted() {
+            router.return_home(ReturnReason::PeerRestarted, &mut |a| {
+                perform(a, net, capture);
+            });
+        }
+        router.set_controlled(controlled.load(Ordering::SeqCst), &mut |a| {
+            perform(a, net, capture);
+        });
+
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
         match events.recv_deadline(wake) {
-            Ok(event) => router.event(event, Instant::now(), &mut |a| perform(a, net, capture)),
+            Ok(event) => {
+                let out = &mut |a| perform(a, net, capture);
+                // May have changed during the wait.
+                router.set_controlled(controlled.load(Ordering::SeqCst), out);
+                router.event(event, Instant::now(), out);
+            }
             Err(RecvTimeoutError::Timeout) => {
                 router.tick(Instant::now(), &mut |a| perform(a, net, capture));
             }
@@ -96,6 +112,8 @@ struct Shared {
     /// because `seq` starts at 1. The main loop picks it up at the next mouse movement; the
     /// user is moving the mouse when this happens.
     peer_edge: AtomicU64,
+    /// The peer does not know that it is controlled.
+    peer_restarted: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -116,6 +134,7 @@ impl Heartbeat {
                         let value = u64::from(seq) << 32 | u64::from(y.clamp(0, NORM_MAX) as u32);
                         s.peer_edge.store(value, Ordering::Relaxed);
                     }
+                    Some(Msg::Leave { seq: 0 }) => s.peer_restarted.store(true, Ordering::Relaxed),
                     // "Port unreachable" returns at once; do not spin on it.
                     None if asked.elapsed() < Duration::from_millis(1) => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -136,6 +155,10 @@ impl Heartbeat {
     fn take_peer_edge(&self) -> Option<(i32, u32)> {
         let value = self.shared.peer_edge.swap(0, Ordering::Relaxed);
         (value != 0).then_some((value as u32 as i32, (value >> 32) as u32))
+    }
+
+    fn take_peer_restarted(&self) -> bool {
+        self.shared.peer_restarted.swap(false, Ordering::Relaxed)
     }
 
     fn rtt_us(&self) -> u64 {

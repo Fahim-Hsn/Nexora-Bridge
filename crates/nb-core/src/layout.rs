@@ -76,7 +76,9 @@ impl Edge {
     /// The point `inset` pixels inside the edge at a normalized height.
     pub fn point(&self, norm_y: i32, inset: i32) -> (i32, i32) {
         let span = i64::from((self.height - 1).max(0));
-        let y = i64::from(norm_y.clamp(0, NORM_MAX)) * span / i64::from(NORM_MAX);
+        let max = i64::from(NORM_MAX);
+        // Rounded, so that a height survives the trip there and back.
+        let y = (i64::from(norm_y.clamp(0, NORM_MAX)) * span + max / 2) / max;
         (self.x - self.outward(inset), self.top + y as i32)
     }
 
@@ -130,6 +132,9 @@ pub(crate) mod tests {
         let (_, middle) = enter(540);
         assert!((449..=450).contains(&middle), "{middle}");
         assert_eq!(pc.point(mac.normalize_y(899), 10), (10, 1079));
+        for y in 0..1080 {
+            assert_eq!(pc.point(pc.normalize_y(y), 0), (0, y));
+        }
         assert_eq!(mac.point(0, 10), (1429, 0));
     }
 
