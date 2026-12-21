@@ -1,5 +1,5 @@
 //! Pretends to be the controlling machine: moves the cursor to the middle of the screen,
-//! draws a circle and clicks. Lets the Mac side be tested without a Windows PC.
+//! draws a circle and clicks, or turns the wheel. Lets the Mac side be tested without a Windows PC.
 
 use std::f64::consts::TAU;
 use std::net::IpAddr;
@@ -11,9 +11,11 @@ use nb_net::{UdpSender, DEFAULT_PORT};
 use nb_protocol::{Button, Msg};
 
 const USAGE: &str = "\
-Usage: fake-sender [--clicks <n>] [--drag] [--peer <ip>] [--port <n>]
+Usage: fake-sender [--clicks <n>] [--drag] [--scroll <notches>] [--peer <ip>] [--port <n>]
   --clicks <n>  clicks at the end: 1 (default), 2 = double-click, 3 = triple-click
-  --drag        hold the left button while drawing the circle";
+  --drag        hold the left button while drawing the circle
+  --scroll <n>  only turn the wheel n notches (negative = towards you) and back, first
+                in whole notches, then in quarters like a high-resolution wheel";
 
 const RADIUS: f64 = 150.0;
 const STEPS: u32 = 750;
@@ -21,7 +23,7 @@ const STEP: Duration = Duration::from_millis(4);
 const MIDDLE: i32 = 32768;
 
 fn main() -> Result<()> {
-    let (mut clicks, mut drag) = (1u32, false);
+    let (mut clicks, mut drag, mut scroll) = (1u32, false, None);
     let (mut peer, mut port) = (IpAddr::from([127, 0, 0, 1]), DEFAULT_PORT);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -29,6 +31,7 @@ fn main() -> Result<()> {
         match arg.as_str() {
             "--clicks" => clicks = value()?.parse()?,
             "--drag" => drag = true,
+            "--scroll" => scroll = Some(value()?.parse::<i16>()?),
             "--peer" => peer = value()?.parse()?,
             "--port" => port = value()?.parse()?,
             _ => bail!("{USAGE}"),
@@ -52,6 +55,12 @@ fn main() -> Result<()> {
         mods: 0,
         seq: 1,
     })?;
+    if let Some(notches) = scroll {
+        turn_wheel(&mut net, notches)?;
+        net.send(&Msg::Leave { seq: 1 })?;
+        println!("done: {notches} notch(es) and back, twice");
+        return Ok(());
+    }
     if drag {
         button(&mut net, true)?;
     }
@@ -92,6 +101,23 @@ fn circle(net: &mut UdpSender) -> Result<()> {
         })?;
         last = (x, y);
         sleep((STEP * step).saturating_sub(start.elapsed()));
+    }
+    Ok(())
+}
+
+/// `notches` there and back, in whole notches and then in quarters.
+fn turn_wheel(net: &mut UdpSender, notches: i16) -> Result<()> {
+    let mut seq = 0;
+    for parts in [1, 4] {
+        for direction in [1, -1] {
+            for _ in 0..u32::from(notches.unsigned_abs()) * parts {
+                seq += 1;
+                let dy = notches.signum() * direction * (120 / parts as i16);
+                net.send(&Msg::Scroll { seq, dx: 0, dy })?;
+                sleep(Duration::from_millis(120 / u64::from(parts)));
+            }
+            sleep(Duration::from_millis(700));
+        }
     }
     Ok(())
 }
