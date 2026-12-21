@@ -21,7 +21,7 @@ Current branch: feat/v0.2-keyboard
 - [x] [any] keystate tracking; `ReleaseAll` on Leave, disconnect, panic hook — `held.rs`, `KeySet`
 - [x] [win] Keyboard capture with WH_KEYBOARD_LL — real hooks tested on loopback with synthetic keys; also releases everything when Windows switches to the lock screen, Ctrl+Alt+Del or UAC (that part has unit tests only)
 - [ ] [mac] Keyboard injection
-- [ ] [any] Return over the right edge of the Mac
+- [x] [any] Return over the right edge of the Mac — the controlled side answers with `Enter`; tested on loopback, not yet on the real Mac
 - [ ] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout`
 - [ ] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll
 - [ ] 🧑 One hour of real use both ways, zero stuck keys
@@ -31,7 +31,7 @@ Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-macOS: test posting real keys, then check wheel and keyboard with Fahim. Windows: return over the right edge of the Mac, then SendInput injection.
+macOS: test posting real keys, `MacCapture::move_cursor`, then check wheel, keyboard and edge return with Fahim. Windows: SendInput injection.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
