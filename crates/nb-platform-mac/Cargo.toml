@@ -8,4 +8,6 @@ repository.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nb-platform.workspace = true
+core-foundation.workspace = true
+core-foundation-sys.workspace = true
 core-graphics.workspace = true
