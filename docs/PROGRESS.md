@@ -16,7 +16,8 @@ Current branch: feat/v0.2-keyboard
 - [x] [any] Scroll Windows → Mac, shared part: router, receiver, protocol units (1/120 notch, positive dy = up, positive dx = right)
 - [x] [win] Capture the wheel, vertical and horizontal, only while the Mac is controlled
 - [ ] [mac] Inject scrolling in `MacInjector::scroll`, natural scrolling respected
-- [ ] [any] HID keymap tables (Windows scan code ↔ HID ↔ macOS kVK) with round-trip tests; modifier remap from config (default Ctrl→Cmd)
+- [x] [any] HID keymap tables (Windows scan code ↔ HID ↔ macOS kVK) with round-trip tests — `nb-protocol/src/keymap.rs`
+- [ ] [any] Modifier remap from config (default Ctrl→Cmd)
 - [ ] [any] keystate tracking; `ReleaseAll` on Leave, disconnect, panic hook
 - [ ] [win] Keyboard capture with WH_KEYBOARD_LL
 - [ ] [mac] Keyboard injection
