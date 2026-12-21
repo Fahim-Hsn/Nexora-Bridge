@@ -318,6 +318,7 @@ version = "0.0.1"
 dependencies = [
  "crossbeam-channel",
  "nb-platform",
+ "nb-protocol",
  "tracing",
  "windows-sys",
 ]
