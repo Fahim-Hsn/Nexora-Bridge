@@ -24,7 +24,9 @@ thiserror = "2"
 anyhow = "1"
 crossbeam-channel = "0.5"
 tracing = "0.1"
-core-graphics = "0.25"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+core-graphics = { version = "0.25", features = ["highsierra"] }
 windows-sys = "0.61"
 ctrlc = { version = "3", features = ["termination"] }
 proptest = { version = "1", default-features = false, features = ["std"] }

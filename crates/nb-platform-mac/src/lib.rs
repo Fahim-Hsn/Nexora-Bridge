@@ -4,6 +4,7 @@
 mod clicks;
 mod injector;
 mod screens;
+mod scroll;
 
 pub use injector::MacInjector;
 pub use screens::MacScreens;

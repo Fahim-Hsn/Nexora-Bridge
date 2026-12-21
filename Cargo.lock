@@ -302,6 +302,8 @@ dependencies = [
 name = "nb-platform-mac"
 version = "0.0.1"
 dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
  "core-graphics",
  "nb-platform",
 ]

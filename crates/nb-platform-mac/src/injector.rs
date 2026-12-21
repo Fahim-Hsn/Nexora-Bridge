@@ -1,14 +1,17 @@
-//! Mouse injection with `CGEventPost`.
+//! Mouse and wheel injection with `CGEventPost`.
 
 use std::time::{Duration, Instant};
 
-use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField};
+use core_graphics::event::{
+    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use nb_platform::{Button, Display, InputInjector, PlatformError, Result, ScreenInfo};
 
 use crate::clicks::ClickCounter;
 use crate::screens::{clamp, cursor, MacScreens};
+use crate::scroll::Wheel;
 
 /// After this long without injected events, read the real cursor position again: the
 /// Mac's own trackpad may have moved it, or the displays may have changed.
@@ -23,6 +26,7 @@ pub struct MacInjector {
     /// Held buttons, oldest first.
     held: [Option<Button>; 5],
     clicks: ClickCounter,
+    wheel: Wheel,
 }
 
 // SAFETY: `CGEventSource` is a reference-counted CoreFoundation object whose reference
@@ -45,6 +49,7 @@ impl MacInjector {
             last_event: None,
             held: [None; 5],
             clicks: ClickCounter::default(),
+            wheel: Wheel::default(),
         })
     }
 
@@ -137,8 +142,26 @@ impl InputInjector for MacInjector {
         Ok(())
     }
 
-    fn scroll(&mut self, _dx: i32, _dy: i32) -> Result<()> {
-        Err(PlatformError::Unsupported) // v0.2
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let now = Instant::now();
+        self.resync_if_idle(now);
+        self.wheel.refresh_setting(now);
+        let (vertical, horizontal) = self.wheel.pixels(dx, dy);
+        if (vertical, horizontal) == (0, 0) {
+            return Ok(());
+        }
+        let event = CGEvent::new_scroll_event(
+            self.source.clone(),
+            ScrollEventUnit::PIXEL,
+            2,
+            vertical,
+            horizontal,
+            0,
+        )
+        .map_err(|()| PlatformError::Os("CGEventCreateScrollWheelEvent2".into()))?;
+        event.set_location(CGPoint::new(self.pos.0, self.pos.1));
+        event.post(CGEventTapLocation::HID);
+        Ok(())
     }
 }
 
@@ -186,6 +209,7 @@ mod tests {
             last_event: None,
             held: [None; 5],
             clicks: ClickCounter::default(),
+            wheel: Wheel::default(),
         }
     }
 
