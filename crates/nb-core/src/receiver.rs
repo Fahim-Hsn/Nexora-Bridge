@@ -9,8 +9,9 @@ use nb_net::{Incoming, UdpReceiver};
 use nb_platform::{InputInjector, ScreenInfo};
 use nb_protocol::Msg;
 
-use crate::held::HeldButtons;
+use crate::held::{Held, KEY_LIMIT};
 use crate::layout::entry_point;
+use crate::remap;
 use crate::PEER_TIMEOUT;
 
 /// Socket timeout for [`serve`]: how often it looks at `stop` and the heartbeat.
@@ -19,14 +20,14 @@ pub const POLL: Duration = Duration::from_millis(250);
 pub struct Receiver<I, S> {
     injector: I,
     screens: S,
-    held: HeldButtons,
+    held: Held,
     last_heard: Option<Instant>,
     inject_failed: bool,
 }
 
 impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     /// `held` is shared so that a panic hook can release the buttons too.
-    pub fn new(injector: I, screens: S, held: HeldButtons) -> Self {
+    pub fn new(injector: I, screens: S, held: Held) -> Self {
         Self {
             injector,
             screens,
@@ -47,8 +48,17 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             Msg::Motion { dx, dy, .. } => self.injector.mouse_move_rel(dx.into(), dy.into()),
             Msg::Scroll { dx, dy, .. } => self.injector.scroll(dx.into(), dy.into()),
             // Repeated presses or releases are ignored.
-            Msg::Button { btn, down } if self.held.set(btn, down) => {
+            Msg::Button { btn, down } if self.held.set_button(btn, down) => {
                 self.injector.button(btn, down)
+            }
+            Msg::Key { hid, down, .. } if hid < KEY_LIMIT => {
+                let hid = remap::to_local(hid);
+                // Repeated presses are key repeat; repeated releases are ignored.
+                if self.held.set_key(hid, down) || down {
+                    self.injector.key(hid, down)
+                } else {
+                    Ok(())
+                }
             }
             Msg::Enter { x, y, .. } => {
                 self.release_all("control entered");
@@ -67,7 +77,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 self.release_all("requested by the peer");
                 Ok(())
             }
-            _ => Ok(()), // Key: v0.2
+            _ => Ok(()),
         };
         if let Err(error) = result {
             // Once is enough; this can happen hundreds of times per second.
@@ -93,7 +103,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     pub fn release_all(&mut self, reason: &str) {
         let count = self.held.release_all(&mut self.injector);
         if count > 0 {
-            tracing::info!(count, reason, "released held buttons");
+            tracing::info!(count, reason, "released held keys and buttons");
         }
     }
 }
@@ -155,13 +165,15 @@ mod tests {
         Rel(i32, i32),
         Abs(i32, i32),
         Button(Button, bool),
+        Key(u16, bool),
     }
 
     #[derive(Default)]
     struct Recorder(Vec<Did>);
 
     impl InputInjector for Recorder {
-        fn key(&mut self, _: u16, _: bool) -> Result<()> {
+        fn key(&mut self, hid: u16, down: bool) -> Result<()> {
+            self.0.push(Did::Key(hid, down));
             Ok(())
         }
         fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -193,7 +205,7 @@ mod tests {
     }
 
     fn receiver() -> Receiver<Recorder, Screens> {
-        Receiver::new(Recorder::default(), Screens, HeldButtons::default())
+        Receiver::new(Recorder::default(), Screens, Held::default())
     }
 
     fn press(btn: Button) -> Msg {
@@ -230,6 +242,37 @@ mod tests {
                 Did::Rel(-3, 4),
                 Did::Button(btn, true),
                 Did::Button(btn, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn keys_are_remapped_repeated_and_released() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let mods = 0;
+        for (hid, down) in [
+            (0xE0, true),
+            (0x06, true),
+            (0x06, true),
+            (0x06, false),
+            (0x06, false),
+            (0x300, true),
+            (0x07, true),
+        ] {
+            r.handle(&Msg::Key { hid, down, mods }, false, now);
+        }
+        r.handle(&Msg::ReleaseAll, false, now);
+        assert_eq!(
+            r.injector.0,
+            [
+                Did::Key(0xE3, true),
+                Did::Key(0x06, true),
+                Did::Key(0x06, true),
+                Did::Key(0x06, false),
+                Did::Key(0x07, true),
+                // Modifiers last.
+                Did::Key(0x07, false),
+                Did::Key(0xE3, false),
             ]
         );
     }

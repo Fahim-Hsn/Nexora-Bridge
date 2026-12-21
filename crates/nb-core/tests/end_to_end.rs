@@ -6,15 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use nb_core::held::HeldButtons;
+use nb_core::held::Held;
 use nb_core::layout::LeftEdge;
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::sender;
 use nb_net::{UdpReceiver, UdpSender};
-use nb_platform::{
-    Button, Display, InputCapture, InputInjector, PlatformError, RawEvent, Result, ScreenInfo,
-};
+use nb_platform::{Button, Display, InputCapture, InputInjector, RawEvent, Result, ScreenInfo};
 
 const SCREEN: Display = Display {
     id: 0,
@@ -48,8 +46,8 @@ impl Fake {
 }
 
 impl InputInjector for Fake {
-    fn key(&mut self, _: u16, _: bool) -> Result<()> {
-        Err(PlatformError::Unsupported)
+    fn key(&mut self, hid: u16, down: bool) -> Result<()> {
+        self.push(format!("key {hid:#x} {down}"))
     }
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
         self.push(format!("rel {dx} {dy}"))
@@ -102,7 +100,7 @@ fn switch_click_and_lose_the_peer() {
 
     std::thread::scope(|s| {
         let listener = s.spawn(|| {
-            let held = HeldButtons::default();
+            let held = Held::default();
             let mut r = Receiver::new(fake.clone(), fake.clone(), held);
             serve(&mut server, &mut r, &stop_rx).unwrap();
         });
@@ -126,11 +124,17 @@ fn switch_click_and_lose_the_peer() {
         tx.send(RawEvent::Scroll { dx: 0, dy: -120 }).unwrap();
         wait_for("scroll", || fake.has("scroll 0 -120"));
 
+        // Ctrl on Windows is Cmd on the Mac.
+        let (hid, down) = (0xE0, true);
+        tx.send(RawEvent::Key { hid, down }).unwrap();
+        wait_for("key", || fake.has("key 0xe3 true"));
+
         // The listener goes away with the button held: it releases the button, and the
         // controlling side gets its mouse back.
         stop_rx.store(true, Ordering::Relaxed);
         listener.join().unwrap();
         assert!(fake.has("Left false"));
+        assert!(fake.has("key 0xe3 false"));
         let lost = Instant::now();
         wait_for("ungrab", || !fake.is_grabbed());
         assert!(lost.elapsed() < Duration::from_secs(3));

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use args::Mode;
-use nb_core::held::HeldButtons;
+use nb_core::held::Held;
 use nb_core::layout::LeftEdge;
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn listen(allow: IpAddr, port: u16, dry_run: bool, stop: &AtomicBool) -> anyhow::Result<()> {
-    let held = HeldButtons::default();
+    let held = Held::default();
     let injector: Box<dyn InputInjector> = if dry_run {
         Box::new(platform::NullInjector)
     } else {
@@ -85,9 +85,9 @@ fn control(peer: SocketAddr, stop: &AtomicBool) -> anyhow::Result<()> {
     Ok(result?)
 }
 
-/// Release held buttons before a crash. Needed because release builds abort on panic,
+/// Release held keys and buttons before a crash. Needed because release builds abort on panic,
 /// so destructors do not run.
-fn release_on_panic(held: HeldButtons) {
+fn release_on_panic(held: Held) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if held.any() {

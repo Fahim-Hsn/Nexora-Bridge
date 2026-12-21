@@ -1,4 +1,4 @@
-//! Mouse capture with low-level hooks.
+//! Mouse and keyboard capture with low-level hooks.
 //!
 //! Everything runs on one thread with a message loop. Windows runs the hook callbacks on
 //! that thread too, while it waits for messages.
@@ -13,27 +13,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Sender};
-use nb_platform::{Button, InputCapture, PlatformError, RawEvent, Result, ScreenInfo};
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use nb_platform::{
+    Button, InputCapture, KeySet, Outbox, PlatformError, RawEvent, Result, ScreenInfo, Sent,
+};
+use nb_protocol::keymap::hid_from_win;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
-};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, GetSystemMetrics, KillTimer, PeekMessageW, PostThreadMessageW,
-    SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, HOOKPROC,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN,
-    SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer, PeekMessageW,
+    PostThreadMessageW, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+    EVENT_SYSTEM_DESKTOPSWITCH, HC_ACTION, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN,
+    SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     XBUTTON1,
 };
 
-use crate::outbox::{Outbox, Sent};
 use crate::screens::{use_physical_pixels, WinScreens};
 
 /// Thread message: a grab has started.
@@ -51,12 +52,13 @@ thread_local! {
     static OUTBOX: RefCell<Option<Outbox>> = const { RefCell::new(None) };
     /// Id of the timer that retries a full channel, 0 before its first use.
     static RETRY_TIMER: Cell<usize> = const { Cell::new(0) };
-    static SWALLOWED: Cell<Swallowed> = const { Cell::new(Swallowed(0)) };
+    static BUTTONS: Cell<Routed> = Cell::default();
+    static KEYS: Cell<Routed> = Cell::default();
     /// `GetTickCount` when the cursor was last moved to the center.
     static CENTERED_AT: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
-/// Mouse capture, plus the keys of the panic hotkey. The keyboard itself stays local.
+/// Captures mouse, wheel and keyboard.
 #[derive(Default)]
 pub struct WinCapture {
     thread: Option<(u32, JoinHandle<()>)>,
@@ -140,6 +142,7 @@ impl Drop for Running {
 struct Session {
     _mouse: Hook,
     _keyboard: Hook,
+    _desktop: DesktopWatch,
     _timer: TimerResolution,
 }
 
@@ -156,6 +159,7 @@ impl Session {
         Ok(Self {
             _mouse: Hook::install(WH_MOUSE_LL, Some(mouse_hook), "mouse hook")?,
             _keyboard: Hook::install(WH_KEYBOARD_LL, Some(keyboard_hook), "keyboard hook")?,
+            _desktop: DesktopWatch::start()?,
             _timer: TimerResolution::one_ms(),
         })
     }
@@ -169,6 +173,9 @@ impl Session {
                 WM_TIMER => retry(),
                 _ => {}
             }
+            // Calls `desktop_switched`.
+            // SAFETY: `msg` was filled in by GetMessageW.
+            unsafe { DispatchMessageW(&msg) };
         }
     }
 }
@@ -253,9 +260,9 @@ fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32))
     let Some((btn, down)) = button(message, info.mouseData) else {
         return grab;
     };
-    let mut swallowed = SWALLOWED.get();
-    let swallow = swallowed.update(btn, down, grab);
-    SWALLOWED.set(swallowed);
+    let mut buttons = BUTTONS.get();
+    let swallow = buttons.update(btn as u16, down, grab);
+    BUTTONS.set(buttons);
     emit(RawEvent::Button { btn, down });
     swallow
 }
@@ -263,7 +270,8 @@ fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32))
 /// Was the movement measured before the cursor went to the center? Then its position does not
 /// match the cursor any more and would look like a jump across half the screen.
 fn is_stale(time: u32) -> bool {
-    // The clock ticks every 16 ms, so equal counts as before. The difference is signed because the clock wraps.
+    // The clock ticks every 16 ms, so equal counts as before. The difference is signed
+    // because the clock wraps.
     CENTERED_AT
         .get()
         .is_some_and(|t| time.wrapping_sub(t) as i32 <= 0)
@@ -300,22 +308,25 @@ fn button(message: u32, data: u32) -> Option<(Button, bool)> {
     })
 }
 
-/// Buttons whose press was swallowed. The release must go the same way as the press, even
+/// Keys or buttons that are down. Repeats and the release go the same way as the press, even
 /// if control moved in between: a lone release can open a menu, a missing one is stuck.
-#[derive(Clone, Copy)]
-struct Swallowed(u8);
+#[derive(Clone, Copy, Default)]
+struct Routed {
+    held: KeySet,
+    swallowed: KeySet,
+}
 
-impl Swallowed {
+impl Routed {
     /// Record a press or release and tell whether to swallow it.
-    fn update(&mut self, btn: Button, down: bool, grab: bool) -> bool {
-        let bit = 1 << btn as u8;
-        if down && grab {
-            self.0 |= bit;
-            return true;
+    fn update(&mut self, id: u16, down: bool, grab: bool) -> bool {
+        if !down {
+            self.held.remove(id);
+            return self.swallowed.remove(id);
         }
-        let was_swallowed = self.0 & bit != 0;
-        self.0 &= !bit;
-        !down && was_swallowed
+        if self.held.insert(id) && grab {
+            self.swallowed.insert(id);
+        }
+        self.swallowed.contains(id)
     }
 }
 
@@ -323,32 +334,99 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, `lparam` points to a KBDLLHOOKSTRUCT during this call.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if info.flags & LLKHF_INJECTED == 0 {
-            if let Some(hid) = hotkey_hid(info.vkCode) {
-                let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-                emit(RawEvent::Key { hid, down });
-            }
+        if on_key(info, GRAB.load(Ordering::SeqCst)) {
+            return 1;
         }
     }
     // SAFETY: passes on the arguments of this callback; the handle is ignored.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-/// USB HID codes for the keys of Ctrl+Alt+Home and Ctrl+Alt+Esc. No other key leaves the hook in v0.1.
-fn hotkey_hid(vk: u32) -> Option<u16> {
-    Some(match u16::try_from(vk).ok()? {
-        VK_LCONTROL => 0xE0,
-        VK_LMENU => 0xE2,
-        VK_RCONTROL => 0xE4,
-        VK_RMENU => 0xE6,
-        VK_HOME => 0x4A,
-        VK_ESCAPE => 0x29,
-        _ => return None,
-    })
+/// Returns `true` if this machine must not see the key.
+fn on_key(info: &KBDLLHOOKSTRUCT, grab: bool) -> bool {
+    if info.flags & LLKHF_INJECTED != 0 {
+        return false;
+    }
+    let extended = info.flags & LLKHF_EXTENDED != 0;
+    let scan = info.scanCode as u16 | if extended { 0xE000 } else { 0 };
+    let Some(hid) = hid_from_win(scan) else {
+        return grab;
+    };
+    let down = info.flags & LLKHF_UP == 0;
+    let mut keys = KEYS.get();
+    let swallow = keys.update(hid, down, grab);
+    KEYS.set(keys);
+    emit(RawEvent::Key { hid, down });
+    swallow
+}
+
+/// Windows shows the lock screen, Ctrl+Alt+Del and UAC on another desktop, where the hooks
+/// see nothing. Whatever is released there would stay down on the peer.
+unsafe extern "system" fn desktop_switched(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    release_held();
+}
+
+fn release_held() {
+    let down = false;
+    for btn in [
+        Button::Left,
+        Button::Right,
+        Button::Middle,
+        Button::Back,
+        Button::Forward,
+    ] {
+        if BUTTONS.get().held.contains(btn as u16) {
+            emit(RawEvent::Button { btn, down });
+        }
+    }
+    for hid in KEYS.get().held.iter() {
+        emit(RawEvent::Key { hid, down });
+    }
+    BUTTONS.set(Routed::default());
+    KEYS.set(Routed::default());
 }
 
 fn last_error(what: &str) -> PlatformError {
     PlatformError::Os(format!("{what}: {}", std::io::Error::last_os_error()))
+}
+
+struct DesktopWatch(HWINEVENTHOOK);
+
+impl DesktopWatch {
+    fn start() -> Result<Self> {
+        // SAFETY: the callback has the right signature and lives as long as the process. It
+        // runs on this thread, from the message loop, so no module is needed.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                null_mut(),
+                Some(desktop_switched),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_null() {
+            return Err(last_error("desktop watch"));
+        }
+        Ok(Self(hook))
+    }
+}
+
+impl Drop for DesktopWatch {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from SetWinEventHook and is released once.
+        unsafe { UnhookWinEvent(self.0) };
+    }
 }
 
 struct Hook(HHOOK);
@@ -460,10 +538,57 @@ mod tests {
         assert_eq!(rx.try_iter().count(), 4);
     }
 
+    fn press(scan: u32, flags: u32) -> KBDLLHOOKSTRUCT {
+        KBDLLHOOKSTRUCT {
+            scanCode: scan,
+            flags,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn only_hotkey_keys_leave_the_hook() {
-        let sent: Vec<u16> = (0..=0xFF).filter_map(hotkey_hid).collect();
-        assert_eq!(sent, [0x29, 0x4A, 0xE0, 0xE4, 0xE2, 0xE6]);
+    fn keys_go_where_their_press_went() {
+        let rx = connect();
+        let (down, up) = (press(0x1E, 0), press(0x1E, LLKHF_UP));
+        // Pressed while local: repeats and release stay local, even during a grab.
+        assert!(!on_key(&down, false));
+        assert!(!on_key(&down, true));
+        assert!(!on_key(&up, true));
+        // Pressed during a grab: swallowed to the end, even after it.
+        assert!(on_key(&down, true));
+        assert!(on_key(&down, false));
+        assert!(on_key(&up, false));
+        assert!(!on_key(&down, false));
+        assert_eq!(rx.try_iter().count(), 7);
+    }
+
+    #[test]
+    fn extended_and_unknown_keys() {
+        let rx = connect();
+        on_key(&press(0x1C, LLKHF_EXTENDED), false);
+        let (hid, down) = (0x58, true); // Keypad Enter
+        assert_eq!(rx.try_recv(), Ok(RawEvent::Key { hid, down }));
+        // Not shared, but the grab holds for every key.
+        assert!(on_key(&press(0x7F, 0), true));
+        assert!(!on_key(&press(0x1E, LLKHF_INJECTED), true));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_desktop_switch_releases_everything() {
+        let rx = connect();
+        on_key(&press(0x1D, 0), true);
+        on_mouse(WM_LBUTTONDOWN, &at(0, 0), true, (0, 0));
+        assert_eq!(rx.try_iter().count(), 2);
+        release_held();
+        let (btn, hid, down) = (Button::Left, 0xE0, false);
+        let released: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            released,
+            [RawEvent::Button { btn, down }, RawEvent::Key { hid, down }]
+        );
+        release_held();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

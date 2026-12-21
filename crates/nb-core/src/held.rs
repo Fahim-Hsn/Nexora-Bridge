@@ -1,7 +1,7 @@
-//! Which mouse buttons are held down on the controlled machine, so they can always be
-//! released (disconnect, shutdown, panic).
+//! Which keys and mouse buttons are held down on the controlled machine, so they can
+//! always be released (disconnect, shutdown, panic).
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use nb_platform::{Button, InputInjector};
@@ -14,46 +14,70 @@ const ALL: [Button; 5] = [
     Button::Forward,
 ];
 
-/// Cheap to clone; clones share state, so a panic hook can release the buttons too.
-#[derive(Debug, Clone, Default)]
-pub struct HeldButtons(Arc<AtomicU8>);
+/// HID codes from here on are not keys of the keyboard page.
+pub const KEY_LIMIT: u16 = 256;
 
-impl HeldButtons {
-    fn bit(btn: Button) -> u8 {
-        match btn {
-            Button::Left => 1,
-            Button::Right => 2,
-            Button::Middle => 4,
-            Button::Back => 8,
-            Button::Forward => 16,
-        }
+/// Cheap to clone; clones share state, so a panic hook can release everything too.
+#[derive(Debug, Clone, Default)]
+pub struct Held(Arc<State>);
+
+#[derive(Debug, Default)]
+struct State {
+    buttons: AtomicU8,
+    /// One bit per HID code.
+    keys: [AtomicU32; 8],
+}
+
+impl Held {
+    /// Record a press or release. Returns `false` if nothing changed.
+    pub fn set_button(&self, btn: Button, down: bool) -> bool {
+        let bit = 1 << btn as u8;
+        let before = if down {
+            self.0.buttons.fetch_or(bit, Ordering::SeqCst)
+        } else {
+            self.0.buttons.fetch_and(!bit, Ordering::SeqCst)
+        };
+        (before & bit != 0) != down
     }
 
-    /// Record a press or release. Returns `false` if nothing changed.
-    pub fn set(&self, btn: Button, down: bool) -> bool {
-        let bit = Self::bit(btn);
+    /// Like [`Self::set_button`]. Codes from [`KEY_LIMIT`] on are ignored.
+    pub fn set_key(&self, hid: u16, down: bool) -> bool {
+        let Some(word) = self.0.keys.get(usize::from(hid / 32)) else {
+            return false;
+        };
+        let bit = 1 << (hid % 32);
         let before = if down {
-            self.0.fetch_or(bit, Ordering::SeqCst)
+            word.fetch_or(bit, Ordering::SeqCst)
         } else {
-            self.0.fetch_and(!bit, Ordering::SeqCst)
+            word.fetch_and(!bit, Ordering::SeqCst)
         };
         (before & bit != 0) != down
     }
 
     pub fn any(&self) -> bool {
-        self.0.load(Ordering::SeqCst) != 0
+        self.0.buttons.load(Ordering::SeqCst) != 0
+            || self.0.keys.iter().any(|w| w.load(Ordering::SeqCst) != 0)
     }
 
-    /// Release everything. Returns how many buttons were held. Keeps going on errors:
-    /// releasing the rest matters more.
+    /// Release everything. Returns how many keys and buttons were held. Keeps going on
+    /// errors: releasing the rest matters more.
     pub fn release_all(&self, injector: &mut dyn InputInjector) -> u32 {
-        let bits = self.0.swap(0, Ordering::SeqCst);
+        let buttons = self.0.buttons.swap(0, Ordering::SeqCst);
+        let mut count = buttons.count_ones();
         for btn in ALL {
-            if bits & Self::bit(btn) != 0 {
+            if buttons & (1 << btn as u8) != 0 {
                 let _ = injector.button(btn, false);
             }
         }
-        bits.count_ones()
+        // Ascending, so modifiers are released last.
+        for (first, word) in (0..KEY_LIMIT).step_by(32).zip(&self.0.keys) {
+            let keys = word.swap(0, Ordering::SeqCst);
+            count += keys.count_ones();
+            for i in (0..32).filter(|i| keys & (1 << i) != 0) {
+                let _ = injector.key(first + i, false);
+            }
+        }
+        count
     }
 }
 
@@ -63,12 +87,17 @@ mod tests {
 
     #[test]
     fn reports_changes_only() {
-        let h = HeldButtons::default();
-        assert!(h.set(Button::Left, true));
-        assert!(!h.set(Button::Left, true));
-        assert!(h.set(Button::Back, true));
-        assert!(h.set(Button::Left, false));
-        assert!(!h.set(Button::Left, false));
+        let h = Held::default();
+        assert!(h.set_button(Button::Left, true));
+        assert!(!h.set_button(Button::Left, true));
+        assert!(h.set_button(Button::Left, false));
+        assert!(!h.any());
+        assert!(h.set_key(0xE7, true));
+        assert!(!h.set_key(0xE7, true));
         assert!(h.any());
+        assert!(h.set_key(0xE7, false));
+        assert!(!h.set_key(0xE7, false));
+        assert!(!h.set_key(KEY_LIMIT, true));
+        assert!(!h.any());
     }
 }

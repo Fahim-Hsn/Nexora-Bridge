@@ -3,10 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use nb_platform::RawEvent;
+use nb_platform::{KeySet, RawEvent};
 use nb_protocol::Msg;
 
-use crate::held::HeldButtons;
+use crate::held::Held;
 use crate::layout::{LeftEdge, NORM_MAX};
 
 /// Motion is added up for this long and sent as one packet.
@@ -43,10 +43,11 @@ pub struct Router {
     remote: bool,
     peer_alive: bool,
     cursor: Option<(i32, i32)>,
-    held: HeldButtons,
-    /// Held Ctrl and Alt keys (left, right).
-    ctrl: [bool; 2],
-    alt: [bool; 2],
+    held: Held,
+    /// Keys that are down.
+    keys: KeySet,
+    /// Those of them that the peer knows about.
+    sent: KeySet,
     /// Motion not sent yet.
     pending: (i32, i32),
     last_motion: Option<Instant>,
@@ -62,9 +63,9 @@ impl Router {
             remote: false,
             peer_alive: false,
             cursor: None,
-            held: HeldButtons::default(),
-            ctrl: [false; 2],
-            alt: [false; 2],
+            held: Held::default(),
+            keys: KeySet::default(),
+            sent: KeySet::default(),
             pending: (0, 0),
             last_motion: None,
             datagram_seq: 0,
@@ -96,14 +97,14 @@ impl Router {
             }
             RawEvent::MouseDelta { dx, .. } => self.maybe_switch(dx, out),
             RawEvent::Button { btn, down } => {
-                self.held.set(btn, down);
+                self.held.set_button(btn, down);
                 if self.remote {
                     // First put the cursor where the user clicked.
                     self.flush(now, out);
                     out(Action::Send(Msg::Button { btn, down }));
                 }
             }
-            RawEvent::Key { hid, down } => self.hotkey(hid, down, out),
+            RawEvent::Key { hid, down } => self.key(hid, down, now, out),
             RawEvent::Scroll { dx, dy } if self.remote => {
                 // First put the cursor over what the user scrolls.
                 self.flush(now, out);
@@ -141,7 +142,8 @@ impl Router {
         }
         self.remote = false;
         self.pending = (0, 0);
-        // Wait for a fresh position, or the old one at the edge would switch right back.
+        self.sent = KeySet::default(); // `ReleaseAll` takes care of them.
+                                       // Wait for a fresh position, or the old one at the edge would switch right back.
         self.cursor = None;
         // Local input first: it must work even if sending fails.
         out(Action::Grab(false));
@@ -174,16 +176,33 @@ impl Router {
         tracing::info!(reason = "left edge", "control moved to the peer");
     }
 
-    fn hotkey(&mut self, hid: u16, down: bool, out: Out) {
-        match hid {
-            HID_LEFT_CTRL => self.ctrl[0] = down,
-            HID_RIGHT_CTRL => self.ctrl[1] = down,
-            HID_LEFT_ALT => self.alt[0] = down,
-            HID_RIGHT_ALT => self.alt[1] = down,
-            HID_HOME | HID_ESCAPE if down && self.ctrl != [false; 2] && self.alt != [false; 2] => {
-                self.return_home(ReturnReason::PanicHotkey, out);
-            }
-            _ => {}
+    fn key(&mut self, hid: u16, down: bool, now: Instant, out: Out) {
+        let first = if down {
+            self.keys.insert(hid)
+        } else {
+            self.keys.remove(hid);
+            false
+        };
+        let held = |a, b| self.keys.contains(a) || self.keys.contains(b);
+        if down
+            && matches!(hid, HID_HOME | HID_ESCAPE)
+            && held(HID_LEFT_CTRL, HID_RIGHT_CTRL)
+            && held(HID_LEFT_ALT, HID_RIGHT_ALT)
+        {
+            self.return_home(ReturnReason::PanicHotkey, out);
+            return;
+        }
+        // A key that was already down when control moved belongs to this machine until it
+        // is released. The capture treats it the same way.
+        let send = if down {
+            self.remote && (first && self.sent.insert(hid) || self.sent.contains(hid))
+        } else {
+            self.sent.remove(hid)
+        };
+        if send {
+            // First put the cursor where it was when the key was pressed.
+            self.flush(now, out);
+            out(Action::Send(Msg::Key { hid, down, mods: 0 }));
         }
     }
 
@@ -352,13 +371,47 @@ mod tests {
         for (ctrl, alt, key) in [(0xE0, 0xE2, HID_HOME), (0xE4, 0xE6, HID_ESCAPE)] {
             let mut r = Rig::remote();
             r.key(ctrl, true);
-            assert_eq!(r.key(key, true), []);
             r.key(alt, true);
             assert_eq!(r.key(key, true), home_actions());
             assert_eq!(r.key(key, true), []);
             // The remembered edge position is stale, so this must not switch.
             assert_eq!(r.delta(-5, 0), []);
         }
+    }
+
+    #[test]
+    fn keys_go_to_the_machine_they_were_pressed_for() {
+        let sent = |hid, down| Action::Send(Msg::Key { hid, down, mods: 0 });
+        let mut r = Rig::new();
+        assert_eq!(r.key(0x04, true), []);
+        r.send(RawEvent::MousePos { x: 0, y: 0 });
+        r.delta(-1, 0);
+        assert!(r.router.is_remote());
+        // Still held from before: neither its repeats nor its release go to the peer.
+        assert_eq!(r.key(0x04, true), []);
+        assert_eq!(r.key(0x04, false), []);
+        assert_eq!(r.key(0x04, true), [sent(0x04, true)]);
+        assert_eq!(r.key(0x04, true), [sent(0x04, true)]);
+        assert_eq!(r.key(0x04, false), [sent(0x04, false)]);
+        // Ctrl+Esc without Alt is an ordinary shortcut.
+        assert_eq!(r.key(HID_LEFT_CTRL, true), [sent(HID_LEFT_CTRL, true)]);
+        assert_eq!(r.key(HID_ESCAPE, true), [sent(HID_ESCAPE, true)]);
+        // After control has returned, releases stay here: the peer got `ReleaseAll`.
+        r.router.return_home(ReturnReason::PeerLost, &mut |_| {});
+        assert_eq!(r.key(HID_ESCAPE, false), []);
+    }
+
+    #[test]
+    fn motion_is_flushed_before_a_key() {
+        let mut r = Rig::remote();
+        r.delta(1, 1);
+        r.delta(5, 5);
+        let key = Msg::Key {
+            hid: 0x04,
+            down: true,
+            mods: 0,
+        };
+        assert_eq!(r.key(0x04, true), [motion(2, 5, 5), Action::Send(key)]);
     }
 
     #[test]

@@ -2,7 +2,6 @@
 #![cfg(windows)]
 
 mod capture;
-mod outbox;
 mod screens;
 
 pub use capture::WinCapture;

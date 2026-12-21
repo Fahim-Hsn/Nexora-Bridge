@@ -1,9 +1,11 @@
 //! Platform traits. Each OS implements them in its own crate
 //! (`nb-platform-win`, `nb-platform-mac`). See docs/ARCHITECTURE.md, "Platform layer".
 
+mod keyset;
 mod outbox;
 
 use crossbeam_channel::Sender;
+pub use keyset::KeySet;
 pub use nb_protocol::Button;
 pub use outbox::{Outbox, Sent};
 
