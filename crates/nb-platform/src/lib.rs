@@ -56,6 +56,8 @@ pub trait InputCapture: Send {
     fn start(&mut self, tx: Sender<RawEvent>) -> Result<()>;
     /// `true` = swallow local events (remote mode).
     fn set_grab(&self, grab: bool);
+    /// Put the local cursor somewhere, just before a grab ends.
+    fn move_cursor(&self, _x: i32, _y: i32) {}
     fn stop(&mut self);
 }
 

@@ -54,9 +54,12 @@ impl Held {
         (before & bit != 0) != down
     }
 
-    pub fn any(&self) -> bool {
+    pub fn any_button(&self) -> bool {
         self.0.buttons.load(Ordering::SeqCst) != 0
-            || self.0.keys.iter().any(|w| w.load(Ordering::SeqCst) != 0)
+    }
+
+    pub fn any(&self) -> bool {
+        self.any_button() || self.0.keys.iter().any(|w| w.load(Ordering::SeqCst) != 0)
     }
 
     /// Release everything. Returns how many keys and buttons were held. Keeps going on
