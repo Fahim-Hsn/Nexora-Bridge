@@ -10,6 +10,7 @@ use nb_net::{Replies, UdpSender};
 use nb_platform::{InputCapture, RawEvent};
 use nb_protocol::Msg;
 
+use crate::layout::NORM_MAX;
 use crate::router::{Action, ReturnReason, Router};
 use crate::{HEARTBEAT, PEER_TIMEOUT};
 
@@ -52,6 +53,10 @@ pub fn run(
             router.set_peer_alive(alive, &mut |a| perform(a, net, capture));
         }
 
+        if let Some((y, seq)) = heartbeat.take_peer_edge() {
+            router.peer_edge(y, seq, &mut |a| perform(a, net, capture));
+        }
+
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
         match events.recv_deadline(wake) {
             Ok(event) => router.event(event, Instant::now(), &mut |a| perform(a, net, capture)),
@@ -72,10 +77,11 @@ fn perform(action: Action, net: &mut UdpSender, capture: &dyn InputCapture) {
         // Errors are left to the heartbeat, which returns control if the peer is gone.
         Action::Send(msg) => drop(net.send(&msg)),
         Action::Grab(grab) => capture.set_grab(grab),
+        Action::MoveCursor(x, y) => capture.move_cursor(x, y),
     }
 }
 
-/// Reads pongs on its own thread.
+/// Reads the peer's replies on its own thread.
 struct Heartbeat {
     shared: Arc<Shared>,
     start: Instant,
@@ -86,6 +92,10 @@ struct Shared {
     /// Microseconds after `start` of the last pong, 0 = none yet.
     last_pong: AtomicU64,
     rtt: AtomicU64,
+    /// The last `Enter` from the peer: `seq` in the upper half, `y` in the lower. 0 = none,
+    /// because `seq` starts at 1. The main loop picks it up at the next mouse movement; the
+    /// user is moving the mouse when this happens.
+    peer_edge: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -102,6 +112,10 @@ impl Heartbeat {
                         s.rtt.store(now.saturating_sub(t), Ordering::Relaxed);
                         s.last_pong.store(now.max(1), Ordering::Relaxed);
                     }
+                    Some(Msg::Enter { y, seq, .. }) => {
+                        let value = u64::from(seq) << 32 | u64::from(y.clamp(0, NORM_MAX) as u32);
+                        s.peer_edge.store(value, Ordering::Relaxed);
+                    }
                     // "Port unreachable" returns at once; do not spin on it.
                     None if asked.elapsed() < Duration::from_millis(1) => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -117,6 +131,11 @@ impl Heartbeat {
         let last = self.shared.last_pong.load(Ordering::Relaxed);
         let now = now.duration_since(self.start).as_micros() as u64;
         last != 0 && now.saturating_sub(last) < PEER_TIMEOUT.as_micros() as u64
+    }
+
+    fn take_peer_edge(&self) -> Option<(i32, u32)> {
+        let value = self.shared.peer_edge.swap(0, Ordering::Relaxed);
+        (value != 0).then_some((value as u32 as i32, (value >> 32) as u32))
     }
 
     fn rtt_us(&self) -> u64 {

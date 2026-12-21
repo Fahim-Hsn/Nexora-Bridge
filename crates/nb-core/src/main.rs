@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use args::Mode;
 use nb_core::held::Held;
-use nb_core::layout::LeftEdge;
+use nb_core::layout::{Edge, PEER_SIDE};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::sender;
@@ -67,7 +67,7 @@ fn listen(allow: IpAddr, port: u16, dry_run: bool, stop: &AtomicBool) -> anyhow:
     if allow.is_loopback() {
         tracing::info!("only this computer can connect; use --allow <ip> for another one");
     }
-    let mut receiver = Receiver::new(injector, platform::Screens, held);
+    let mut receiver = Receiver::new(injector, platform::Screens, held, PEER_SIDE);
     serve(&mut net, &mut receiver, stop)?;
     Ok(())
 }
@@ -75,10 +75,10 @@ fn listen(allow: IpAddr, port: u16, dry_run: bool, stop: &AtomicBool) -> anyhow:
 fn control(peer: SocketAddr, stop: &AtomicBool) -> anyhow::Result<()> {
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
     let mut net = UdpSender::connect(peer)?;
-    let mut router = Router::new(LeftEdge::of(&platform::Screens.displays()));
+    let mut router = Router::new(Edge::of(&platform::Screens.displays(), PEER_SIDE));
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
-    tracing::info!(%peer, "controlling: push the cursor against the left edge to switch");
+    tracing::info!(%peer, "controlling: push the cursor against the edge to switch");
     let result = sender::run(&mut net, &*capture, &rx, &mut router, stop);
     capture.set_grab(false);
     capture.stop();

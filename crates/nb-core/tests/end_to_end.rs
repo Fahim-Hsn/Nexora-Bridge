@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use nb_core::held::Held;
-use nb_core::layout::LeftEdge;
+use nb_core::layout::{Edge, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::sender;
@@ -28,6 +28,8 @@ const SCREEN: Display = Display {
 struct Fake {
     log: Arc<Mutex<Vec<String>>>,
     grabbed: Arc<AtomicBool>,
+    /// Cursor of the controlled machine.
+    pos: Arc<Mutex<(i32, i32)>>,
 }
 
 impl Fake {
@@ -46,13 +48,19 @@ impl Fake {
 }
 
 impl InputInjector for Fake {
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        Some(*self.pos.lock().unwrap())
+    }
     fn key(&mut self, hid: u16, down: bool) -> Result<()> {
         self.push(format!("key {hid:#x} {down}"))
     }
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let mut p = self.pos.lock().unwrap();
+        *p = ((p.0 + dx).clamp(0, 999), (p.1 + dy).clamp(0, 999));
         self.push(format!("rel {dx} {dy}"))
     }
     fn mouse_move_abs(&mut self, x: i32, y: i32) -> Result<()> {
+        *self.pos.lock().unwrap() = (x, y);
         self.push(format!("abs {x} {y}"))
     }
     fn button(&mut self, btn: Button, down: bool) -> Result<()> {
@@ -79,6 +87,9 @@ impl InputCapture for Fake {
     fn set_grab(&self, grab: bool) {
         self.grabbed.store(grab, Ordering::SeqCst);
     }
+    fn move_cursor(&self, x: i32, y: i32) {
+        self.push(format!("local cursor {x} {y}")).unwrap();
+    }
     fn stop(&mut self) {}
 }
 
@@ -101,11 +112,11 @@ fn switch_click_and_lose_the_peer() {
     std::thread::scope(|s| {
         let listener = s.spawn(|| {
             let held = Held::default();
-            let mut r = Receiver::new(fake.clone(), fake.clone(), held);
+            let mut r = Receiver::new(fake.clone(), fake.clone(), held, Side::Right);
             serve(&mut server, &mut r, &stop_rx).unwrap();
         });
         let controller = s.spawn(|| {
-            let mut router = Router::new(LeftEdge::of(&[SCREEN]));
+            let mut router = Router::new(Edge::of(&[SCREEN], Side::Left));
             sender::run(&mut client, &fake, &rx, &mut router, &stop_tx).unwrap();
         });
 
@@ -116,6 +127,18 @@ fn switch_click_and_lose_the_peer() {
             fake.is_grabbed()
         });
         wait_for("enter", || fake.has("abs 999 0"));
+
+        // Down the edge and against it: control comes back at the same height.
+        wait_for("return over the edge", || {
+            tx.send(RawEvent::MouseDelta { dx: 4, dy: 999 }).unwrap();
+            !fake.is_grabbed()
+        });
+        assert!(fake.has("local cursor 10 999"));
+        wait_for("switch again", || {
+            tx.send(RawEvent::MousePos { x: 0, y: 0 }).unwrap();
+            tx.send(RawEvent::MouseDelta { dx: -1, dy: 0 }).unwrap();
+            fake.is_grabbed()
+        });
 
         let (btn, down) = (Button::Left, true);
         tx.send(RawEvent::MouseDelta { dx: -7, dy: 9 }).unwrap();

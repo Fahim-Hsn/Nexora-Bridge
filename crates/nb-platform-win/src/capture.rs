@@ -103,6 +103,11 @@ impl InputCapture for WinCapture {
         }
     }
 
+    fn move_cursor(&self, x: i32, y: i32) {
+        // SAFETY: no preconditions.
+        unsafe { SetCursorPos(x, y) };
+    }
+
     fn stop(&mut self) {
         GRAB.store(false, Ordering::SeqCst);
         if let Some((id, thread)) = self.thread.take() {

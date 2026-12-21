@@ -7,10 +7,13 @@ use nb_platform::{KeySet, RawEvent};
 use nb_protocol::Msg;
 
 use crate::held::Held;
-use crate::layout::{LeftEdge, NORM_MAX};
+use crate::layout::Edge;
 
 /// Motion is added up for this long and sent as one packet.
 const COALESCE: Duration = Duration::from_millis(2);
+/// Where the cursor appears when it comes back over the edge. Right at the edge, a tremble
+/// would send it away again.
+const RETURN_INSET: i32 = 10;
 
 // USB HID usage codes of the panic hotkeys: Ctrl+Alt+Home, and Ctrl+Alt+Esc for keyboards
 // without a Home key.
@@ -26,11 +29,14 @@ pub enum Action {
     Send(Msg),
     /// Start (`true`) or stop swallowing local input.
     Grab(bool),
+    /// Put the local cursor here.
+    MoveCursor(i32, i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReturnReason {
     PanicHotkey,
+    PeerEdge,
     PeerLost,
     Shutdown,
 }
@@ -39,7 +45,7 @@ pub enum ReturnReason {
 pub type Out<'a> = &'a mut dyn FnMut(Action);
 
 pub struct Router {
-    edge: Option<LeftEdge>,
+    edge: Option<Edge>,
     remote: bool,
     peer_alive: bool,
     cursor: Option<(i32, i32)>,
@@ -57,7 +63,7 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new(edge: Option<LeftEdge>) -> Self {
+    pub fn new(edge: Option<Edge>) -> Self {
         Self {
             edge,
             remote: false,
@@ -135,6 +141,19 @@ impl Router {
         self.last_motion.map(|t| t + COALESCE)
     }
 
+    /// The user pushed the cursor over the peer's edge towards this machine, at the
+    /// normalized height `y`. `seq` is the one of our `Enter`; an old one is ignored.
+    pub fn peer_edge(&mut self, y: i32, seq: u32, out: Out) {
+        if !self.remote || seq != self.switch_seq || self.held.any_button() {
+            return;
+        }
+        if let Some(edge) = self.edge {
+            let (x, y) = edge.point(y, RETURN_INSET);
+            out(Action::MoveCursor(x, y));
+        }
+        self.return_home(ReturnReason::PeerEdge, out);
+    }
+
     /// Take control back to this machine.
     pub fn return_home(&mut self, reason: ReturnReason, out: Out) {
         if !self.remote {
@@ -159,7 +178,11 @@ impl Router {
             return;
         };
         // A held button means a drag is going on.
-        if dx >= 0 || !self.peer_alive || self.held.any() || !edge.touches(cursor) {
+        if edge.outward(dx) <= 0
+            || !self.peer_alive
+            || self.held.any_button()
+            || !edge.touches(cursor)
+        {
             return;
         }
         self.remote = true;
@@ -168,12 +191,12 @@ impl Router {
         self.switch_seq += 1;
         out(Action::Grab(true));
         out(Action::Send(Msg::Enter {
-            x: NORM_MAX,
+            x: edge.peer_x(),
             y: edge.normalize_y(cursor.1),
             mods: 0,
             seq: self.switch_seq,
         }));
-        tracing::info!(reason = "left edge", "control moved to the peer");
+        tracing::info!(reason = "edge", "control moved to the peer");
     }
 
     fn key(&mut self, hid: u16, down: bool, now: Instant, out: Out) {
@@ -231,7 +254,7 @@ fn clamp_i16(v: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::tests::display;
+    use crate::layout::{tests::display, Side, NORM_MAX};
     use nb_protocol::Button;
 
     struct Rig {
@@ -241,7 +264,7 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
-            let mut router = Router::new(LeftEdge::of(&[display(0, 0, 1920, 1080)]));
+            let mut router = Router::new(Edge::of(&[display(0, 0, 1920, 1080)], Side::Left));
             router.set_peer_alive(true, &mut |_| {});
             Self {
                 router,
@@ -412,6 +435,21 @@ mod tests {
             mods: 0,
         };
         assert_eq!(r.key(0x04, true), [motion(2, 5, 5), Action::Send(key)]);
+    }
+
+    #[test]
+    fn the_peer_edge_returns_control_at_the_same_height() {
+        let mut r = Rig::remote();
+        let mut edge = |seq| {
+            let mut v = Vec::new();
+            r.router.peer_edge(NORM_MAX, seq, &mut |a| v.push(a));
+            v
+        };
+        assert_eq!(edge(0), [], "from an earlier switch");
+        let actions = edge(1);
+        assert_eq!(actions[0], Action::MoveCursor(10, 1079));
+        assert_eq!(actions[1..], home_actions());
+        assert_eq!(edge(1), [], "already back");
     }
 
     #[test]
