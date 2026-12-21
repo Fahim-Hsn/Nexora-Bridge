@@ -1,6 +1,6 @@
 //! Picks the platform crate for this OS.
 
-use nb_platform::{Display, InputCapture, InputInjector, PlatformError, Result, ScreenInfo};
+use nb_platform::{Display, InputCapture, InputInjector, Result, ScreenInfo};
 
 pub const INJECT_HELP: &str = "cannot control this computer. On macOS, allow the app that \
     runs the daemon (Terminal, VS Code...) in System Settings > Privacy & Security > \
@@ -16,7 +16,7 @@ pub fn injector() -> Result<Box<dyn InputInjector>> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn injector() -> Result<Box<dyn InputInjector>> {
-    Err(PlatformError::Unsupported)
+    Err(nb_platform::PlatformError::Unsupported)
 }
 
 #[cfg(windows)]
@@ -31,7 +31,7 @@ pub fn capture() -> Result<Box<dyn InputCapture>> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn capture() -> Result<Box<dyn InputCapture>> {
-    Err(PlatformError::Unsupported)
+    Err(nb_platform::PlatformError::Unsupported)
 }
 
 /// Screens of this machine.
