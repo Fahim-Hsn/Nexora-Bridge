@@ -15,7 +15,7 @@ Current branch: feat/v0.2-keyboard
 ## v0.2 tasks
 - [x] [any] Scroll Windows → Mac, shared part: router, receiver, protocol units (1/120 notch, positive dy = up, positive dx = right)
 - [x] [win] Capture the wheel, vertical and horizontal, only while the Mac is controlled
-- [ ] [mac] Inject scrolling in `MacInjector::scroll`, natural scrolling respected
+- [x] [mac] Inject scrolling in `MacInjector::scroll`, natural scrolling respected — `scroll.rs`; checked through daemon and `fake-sender --scroll` with natural scrolling on (5 notches = 240 px, back to the start, whole and quarter notches); not yet tried with the setting off or with the real wheel
 - [x] [any] HID keymap tables (Windows scan code ↔ HID ↔ macOS kVK) with round-trip tests — `nb-protocol/src/keymap.rs`
 - [ ] [any] Modifier remap from config (default Ctrl→Cmd)
 - [ ] [any] keystate tracking; `ReleaseAll` on Leave, disconnect, panic hook
