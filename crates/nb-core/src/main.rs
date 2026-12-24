@@ -249,20 +249,33 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// How long both users have to start pairing and compare the code.
-const PAIR_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the other computer has to start pairing too.
+const PAIR_TIME: Duration = Duration::from_secs(120);
+/// How long both users have to compare the code and answer, once it is shown.
+const ANSWER_TIME: Duration = Duration::from_secs(120);
 
 fn pair(ip: IpAddr, config: &Config) -> anyhow::Result<()> {
     let identity = identity()?;
     let peer = SocketAddr::from((ip, config.port));
     println!("Pairing with {peer}. Run `nexora-bridge-daemon --pair <this computer's IP>` on the other computer now.");
-    let paired = nb_net::pair(&identity, config.port, peer, PAIR_TIME, |code, id| {
-        println!();
-        println!("    Code: {code}");
-        println!();
-        println!("Other computer: device {id}");
-        ask("Does the other computer show the same code? [y/N] ")
-    })?;
+    let paired = nb_net::pair(
+        &identity,
+        config.port,
+        peer,
+        PAIR_TIME,
+        ANSWER_TIME,
+        |code, id| {
+            println!();
+            println!("    Code: {code}");
+            println!();
+            println!("Other computer: device {id}");
+            println!(
+                "Answer on both computers within {} s.",
+                ANSWER_TIME.as_secs()
+            );
+            ask("Does the other computer show the same code? [y/N] ")
+        },
+    )?;
     let mut peers = Peers::load()?;
     peers.add(Peer {
         key: paired.key,
