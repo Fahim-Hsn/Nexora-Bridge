@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use args::Mode;
-use nb_core::held::HeldButtons;
-use nb_core::layout::LeftEdge;
+use nb_core::config::Config;
+use nb_core::held::Held;
+use nb_core::layout::{Edge, PEER_SIDE};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
-use nb_core::sender;
+use nb_core::{sender, Link};
 use nb_net::{UdpReceiver, UdpSender};
 use nb_platform::{InputInjector, ScreenInfo};
 
@@ -39,21 +40,56 @@ fn main() -> anyhow::Result<()> {
         "nexora-bridge-daemon starting"
     );
 
+    let mut config = Config::load()?;
+    if let Some(port) = args.port {
+        config.port = port;
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
 
     match args.mode {
-        Mode::Listen { allow, dry_run } => listen(allow, args.port, dry_run, &stop)?,
-        Mode::Peer(ip) => control((ip, args.port).into(), &stop)?,
+        Mode::Link(ip) => link(ip, config, &stop)?,
+        Mode::Listen { allow, dry_run } => {
+            let (mut net, mut receiver) = listen(allow, &config, dry_run)?;
+            serve(&mut net, &mut receiver, &stop)?;
+        }
+        Mode::Peer(ip) => control(ip, config, &Link::default(), &stop)?,
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     tracing::info!("stopped");
     Ok(())
 }
 
-fn listen(allow: IpAddr, port: u16, dry_run: bool, stop: &AtomicBool) -> anyhow::Result<()> {
-    let held = HeldButtons::default();
+type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
+
+/// Both directions. The receiver has its own thread, so that injecting never waits for
+/// capturing.
+fn link(ip: IpAddr, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
+    let (mut net, mut receiver) = listen(ip, &config, false)?;
+    let link = receiver.link();
+    std::thread::scope(|s| {
+        let served = s.spawn(move || {
+            let result = serve(&mut net, &mut receiver, stop);
+            // One half alone would leave the user without a way back.
+            stop.store(true, Ordering::Relaxed);
+            result
+        });
+        let result = control(ip, config, &link, stop);
+        stop.store(true, Ordering::Relaxed);
+        served.join().expect("receiver thread panicked")?;
+        result
+    })
+}
+
+fn listen(
+    allow: IpAddr,
+    config: &Config,
+    dry_run: bool,
+) -> anyhow::Result<(UdpReceiver, LocalReceiver)> {
+    let port = config.port;
+    let held = Held::default();
     let injector: Box<dyn InputInjector> = if dry_run {
         Box::new(platform::NullInjector)
     } else {
@@ -61,33 +97,42 @@ fn listen(allow: IpAddr, port: u16, dry_run: bool, stop: &AtomicBool) -> anyhow:
         release_on_panic(held.clone());
         injector
     };
-    let mut net = UdpReceiver::bind(allow, port, POLL)
+    let net = UdpReceiver::bind(allow, port, POLL)
         .with_context(|| format!("could not listen on UDP port {port}"))?;
     tracing::info!(%allow, port, dry_run, "listening");
     if allow.is_loopback() {
         tracing::info!("only this computer can connect; use --allow <ip> for another one");
     }
-    let mut receiver = Receiver::new(injector, platform::Screens, held);
-    serve(&mut net, &mut receiver, stop)?;
-    Ok(())
+    Ok((
+        net,
+        Receiver::new(
+            injector,
+            platform::Screens,
+            held,
+            PEER_SIDE,
+            config.remap.clone(),
+        ),
+    ))
 }
 
-fn control(peer: SocketAddr, stop: &AtomicBool) -> anyhow::Result<()> {
+fn control(ip: IpAddr, config: Config, link: &Link, stop: &AtomicBool) -> anyhow::Result<()> {
+    let peer = SocketAddr::from((ip, config.port));
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
     let mut net = UdpSender::connect(peer)?;
-    let mut router = Router::new(LeftEdge::of(&platform::Screens.displays()));
+    let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
+    let mut router = Router::new(edge, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
-    tracing::info!(%peer, "controlling: push the cursor against the left edge to switch");
-    let result = sender::run(&mut net, &*capture, &rx, &mut router, stop);
+    tracing::info!(%peer, "controlling: push the cursor against the edge to switch");
+    let result = sender::run(&mut net, &*capture, &rx, &mut router, link, stop);
     capture.set_grab(false);
     capture.stop();
     Ok(result?)
 }
 
-/// Release held buttons before a crash. Needed because release builds abort on panic,
+/// Release held keys and buttons before a crash. Needed because release builds abort on panic,
 /// so destructors do not run.
-fn release_on_panic(held: HeldButtons) {
+fn release_on_panic(held: Held) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if held.any() {

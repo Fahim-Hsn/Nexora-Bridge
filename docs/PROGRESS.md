@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.1
-Current branch: feat/v0.1-mouse
+Current milestone: v0.2
+Current branch: feat/v0.2-keyboard
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -12,18 +12,37 @@ Current branch: feat/v0.1-mouse
 - [x] 🧑 Mac cursor moves/clicks from fake-sender — confirmed by Fahim 2026-12-21 (circle, double-click, drag); loopback latency with real injection p99 0.468 ms
 - [x] 🧑 Windows → Mac works, panic hotkey returns — confirmed by Fahim 2026-12-21, drag included. Latency p99 < 10 ms was **not** met over Wi-Fi (round trip 10 to 21 ms); accepted for v0.1 because Fahim does not notice it, measure again in v0.3
 
+## v0.2 tasks
+- [x] [any] Scroll Windows → Mac, shared part: router, receiver, protocol units (1/120 notch, positive dy = up, positive dx = right)
+- [x] [win] Capture the wheel, vertical and horizontal, only while the Mac is controlled
+- [x] [mac] Inject scrolling in `MacInjector::scroll`, natural scrolling respected — `scroll.rs`; checked through daemon and `fake-sender --scroll` with natural scrolling on (5 notches = 240 px, back to the start, whole and quarter notches); not yet tried with the setting off or with the real wheel
+- [x] [any] HID keymap tables (Windows scan code ↔ HID ↔ macOS kVK) with round-trip tests — `nb-protocol/src/keymap.rs`
+- [x] [any] Modifier remap from config (default Ctrl→Cmd) — `config.rs` reads `config.toml` (port, return hotkeys, remap), see CONFIG.md; unit tests only, not yet tried with a real file
+- [x] [any] Both directions from one daemon — `--link <ip>` on both computers; end-to-end test with two fake machines on loopback; between the real ones Windows → Mac and back works, Mac → Windows works, the way back to the Mac is fixed but not yet confirmed there
+- [x] [any] keystate tracking; `ReleaseAll` on Leave, disconnect, panic hook — `held.rs`, `KeySet`
+- [x] [win] Keyboard capture with WH_KEYBOARD_LL — real hooks tested on loopback with synthetic keys; also releases everything when Windows switches to the lock screen, Ctrl+Alt+Del or UAC (that part has unit tests only)
+- [x] [mac] Keyboard injection — `keyboard.rs`, `lock.rs`; checked by posting into a test window: letters, repeats, shortcuts, left/right modifiers, Cmd+click, Shift+scroll, Caps Lock, volume and mute; Fahim confirms it with the real Windows keyboard 2026-12-21
+- [x] [any] Return over the right edge of the Mac — the controlled side answers with `Enter`; works on the real Mac (11 of 11 visits in the log, one of them a minute long)
+- [x] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout` — `capture.rs`, `cursor.rs`; a forced tap timeout recovers by itself. The warp alone did not hold the cursor with the real trackpad (macOS 26.7), so it is now hidden during a grab, see DECISIONS 2026-12-24. Confirmed by Fahim with the real trackpad on 2026-12-24: Windows can be controlled, the Mac cursor stays hidden and does not move, it comes back at the right edge after a return (27 edge returns in the log), `Ctrl+Option+Esc` returns (log: `PanicHotkey`), and after `kill -9` during a grab the cursor and trackpad work again on the Mac
+- [x] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll — `injector.rs`; exact cursor movement tested live, keys and clicks not yet with the real Mac
+- [x] 🧑 One hour of real use both ways, zero stuck keys — Fahim, 2026-12-24: no stuck keys. Mac log 14:47–16:25 UTC: 19 switches Mac → Windows (16 back over the edge, 3 by hotkey), 22 visits Windows → Mac, no errors; it ends with `peer lost` when the test was over
+
 ## Waiting for Fahim
-Merge PR #1 (`v0.1: one-way mouse`) into `main`.
+Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-After the merge, create `feat/v0.2-keyboard` from `origin/main` and copy the v0.2 tasks from AGENT_PLAN.md. Start with scrolling, which Fahim missed in the v0.1 test.
+v0.2 is complete; the PR to `main` waits for Fahim. After the merge: v0.3 (QUIC) on `feat/v0.3-quic`, starting with the `[any]` tasks.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
 - `docs/ARCHITECTURE.md` was missing from the folder; restored unchanged from the starter zip.
 - `.githooks/commit-msg` was missing; written from the rule in AGENT_PLAN.md section 2a.
 - Fahim's Windows PC has the MSYS2 Rust (`x86_64-pc-windows-gnu`), whose `dlltool` fails on paths with spaces. Before any cargo command there, in PowerShell: `$env:CARGO_TARGET_DIR = (New-Object -ComObject Scripting.FileSystemObject).GetFolder("$PWD\target").ShortPath` (create `target` first if it is missing). CI uses MSVC and is not affected.
-- Real grab check on Windows, moves the cursor: `cargo test -p nb-platform-win -- --ignored`.
+- Real grab check on Windows, moves the cursor: `cargo test -p nb-platform-win --lib -- --ignored --test-threads=1` (both tests move the same cursor).
 - 2026-12-21, real mouse, Windows (wired) to the real Mac: switching at the left edge works and Fahim reports that it works on the Mac; stopping the Mac daemon gave the mouse back (log: `PeerLost`). Still open: the panic hotkey (Fahim's keyboard has no Home key, so Ctrl+Alt+Esc was added), details on clicks, drag and speed, and latency: four latency-bench runs gave a round-trip p99 of 14.1, 11.4, 10.4 and 8.5 ms (p50 2.4 ms, no loss). Plain ping to the Mac is similar (p99 6.7 to 12.4 ms), so the delay is in the network.
 - 2026-12-21, second round with the real mouse (PC wired, Mac on 5 GHz Wi-Fi): Ctrl+Alt+Esc returned control 7 of 7 times (log); Fahim confirms click, double-click and right-click, the speed is right and nothing has stuttered so far. Drag was not reported. Scrolling does nothing, as planned (v0.2). Latency is still over the gate: round-trip p99 14.2, 14.5, 15.1, 10.0 and 21.3 ms, p50 2.4 to 3.3 ms, spikes near 100 ms in every run, no loss. Fahim decides whether to accept it or to test with the Mac on a cable.
+- 2026-12-21, real keyboard and wheel, Windows to the real Mac: Fahim reports that both work. The return over the edge worked once (Windows log: `PeerEdge`, 0.2 s after the switch); a longer visit that ends over the edge is still to be tried.
+- 2026-12-22, `--link` between the real machines: Fahim controls Windows from the Mac, but neither log had a return from Windows. Cause: Barrier was still running on the PC, and its hook swallows every movement to the left edge, injected ones included, so the cursor never touched it. Reproduced and fixed with the real daemon on loopback while Barrier ran: the old build never returned, the new one did at 1, 7 and 40 px per step. The live cursor test in `injector.rs` fails while Barrier runs.
+- 2026-12-21, 18:51:36 UTC: both directions were silent for 2 s and recovered by themselves. Neither machine slept, and the Windows event log is empty for that time. Cause unknown; watch for it during the hour of real use.
+- 2026-12-24, Windows log of a short test (Mac on Wi-Fi, now 192.168.0.12): 26 visits Windows → Mac, all ended over the edge, no errors; Fahim reports no bounce. Mac → Windows: two visits; the first was ended by the Windows mouse pushing against the edge (`handing control back`), and the Windows mouse switched to the Mac right after, as intended. Not seen in the Windows log: a Mac → Windows visit ended over the edge or by `Ctrl+Option+Esc` (that shows in the Mac log). Barrier was still running.

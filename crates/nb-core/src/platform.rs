@@ -1,21 +1,27 @@
 //! Picks the platform crate for this OS.
 
-use nb_platform::{Display, InputCapture, InputInjector, PlatformError, Result, ScreenInfo};
+use nb_platform::{Display, InputCapture, InputInjector, Result, ScreenInfo};
 
 pub const INJECT_HELP: &str = "cannot control this computer. On macOS, allow the app that \
     runs the daemon (Terminal, VS Code...) in System Settings > Privacy & Security > \
     Accessibility, then start it again";
 
-pub const CAPTURE_HELP: &str = "cannot capture input on this OS yet (v0.1: Windows only)";
+pub const CAPTURE_HELP: &str = "cannot capture input on this computer. On macOS it needs the \
+    Accessibility permission, see --listen";
 
 #[cfg(target_os = "macos")]
 pub fn injector() -> Result<Box<dyn InputInjector>> {
     Ok(Box::new(nb_platform_mac::MacInjector::new()?))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub fn injector() -> Result<Box<dyn InputInjector>> {
-    Err(PlatformError::Unsupported)
+    Ok(Box::new(nb_platform_win::WinInjector::new()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn injector() -> Result<Box<dyn InputInjector>> {
+    Err(nb_platform::PlatformError::Unsupported)
 }
 
 #[cfg(windows)]
@@ -23,9 +29,14 @@ pub fn capture() -> Result<Box<dyn InputCapture>> {
     Ok(Box::new(nb_platform_win::WinCapture::new()))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn capture() -> Result<Box<dyn InputCapture>> {
-    Err(PlatformError::Unsupported)
+    Ok(Box::new(nb_platform_mac::MacCapture::new()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn capture() -> Result<Box<dyn InputCapture>> {
+    Err(nb_platform::PlatformError::Unsupported)
 }
 
 /// Screens of this machine.

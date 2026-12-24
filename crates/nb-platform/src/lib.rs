@@ -1,8 +1,13 @@
 //! Platform traits. Each OS implements them in its own crate
 //! (`nb-platform-win`, `nb-platform-mac`). See docs/ARCHITECTURE.md, "Platform layer".
 
+mod keyset;
+mod outbox;
+
 use crossbeam_channel::Sender;
+pub use keyset::KeySet;
 pub use nb_protocol::Button;
+pub use outbox::{Outbox, Sent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
@@ -33,6 +38,8 @@ pub enum RawEvent {
         btn: Button,
         down: bool,
     },
+    /// In 1/120 of a wheel notch. Positive `dy` turns the wheel away from the user (up),
+    /// positive `dx` scrolls to the right.
     Scroll {
         dx: i32,
         dy: i32,
@@ -49,6 +56,8 @@ pub trait InputCapture: Send {
     fn start(&mut self, tx: Sender<RawEvent>) -> Result<()>;
     /// `true` = swallow local events (remote mode).
     fn set_grab(&self, grab: bool);
+    /// Put the local cursor somewhere, just before a grab ends.
+    fn move_cursor(&self, _x: i32, _y: i32) {}
     fn stop(&mut self);
 }
 
@@ -57,7 +66,14 @@ pub trait InputInjector: Send {
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()>;
     fn mouse_move_abs(&mut self, x: i32, y: i32) -> Result<()>;
     fn button(&mut self, btn: Button, down: bool) -> Result<()>;
+    /// Units and signs as in [`RawEvent::Scroll`].
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()>;
+    /// Where the injected cursor is now, always on a display. Unlike
+    /// [`ScreenInfo::cursor_pos`] this includes the event injected last. `None` if the
+    /// injector does not know it.
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
@@ -75,6 +91,9 @@ impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
     }
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
         (**self).scroll(dx, dy)
+    }
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        (**self).cursor_pos()
     }
 }
 

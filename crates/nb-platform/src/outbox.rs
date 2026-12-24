@@ -2,8 +2,8 @@
 
 use std::collections::VecDeque;
 
+use crate::RawEvent;
 use crossbeam_channel::{Sender, TrySendError};
-use nb_platform::RawEvent;
 
 /// More than this many waiting buttons and keys would allocate. That takes a router that
 /// has been stuck for a long time.
@@ -68,8 +68,8 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Button;
     use crossbeam_channel::bounded;
-    use nb_platform::Button;
 
     const MOVE: RawEvent = RawEvent::MouseDelta { dx: 1, dy: 0 };
 
