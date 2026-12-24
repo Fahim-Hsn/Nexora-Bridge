@@ -23,7 +23,7 @@ Current branch: feat/v0.2-keyboard
 - [x] [win] Keyboard capture with WH_KEYBOARD_LL — real hooks tested on loopback with synthetic keys; also releases everything when Windows switches to the lock screen, Ctrl+Alt+Del or UAC (that part has unit tests only)
 - [x] [mac] Keyboard injection — `keyboard.rs`, `lock.rs`; checked by posting into a test window: letters, repeats, shortcuts, left/right modifiers, Cmd+click, Shift+scroll, Caps Lock, volume and mute; Fahim confirms it with the real Windows keyboard 2026-12-21
 - [x] [any] Return over the right edge of the Mac — the controlled side answers with `Enter`; works on the real Mac (11 of 11 visits in the log, one of them a minute long)
-- [ ] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout` — `capture.rs` is written, with `move_cursor`; checked with events posted by another process. A forced tap timeout recovers by itself. Used from the daemon with the real trackpad on 2026-12-22: Windows can be controlled and the edge return works, but the Mac cursor moved too and control sometimes jumped back to Windows 0.25 s after a return. Both fixed, checked with simulated movement only. Open: confirm the fix with the real trackpad, `Ctrl+Option+Esc`, `kill -9` during a grab
+- [x] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout` — `capture.rs`, `cursor.rs`; a forced tap timeout recovers by itself. The warp alone did not hold the cursor with the real trackpad (macOS 26.7), so it is now hidden during a grab, see DECISIONS 2026-12-24. Confirmed by Fahim with the real trackpad on 2026-12-24: Windows can be controlled, the Mac cursor stays hidden and does not move, it comes back at the right edge after a return (27 edge returns in the log), `Ctrl+Option+Esc` returns (log: `PanicHotkey`), and after `kill -9` during a grab the cursor and trackpad work again on the Mac
 - [x] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll — `injector.rs`; exact cursor movement tested live, keys and clicks not yet with the real Mac
 - [ ] 🧑 One hour of real use both ways, zero stuck keys
 
@@ -32,7 +32,7 @@ Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-With Fahim: return from Windows to the Mac by edge and by hotkey (the Mac log must say `PeerEdge` and `PanicHotkey`), `kill -9` on the Mac during a grab, then the hour of real use.
+With Fahim: the hour of real use both ways. The Mac side of the return by edge and by hotkey and `kill -9` during a grab are confirmed (2026-12-24).
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
