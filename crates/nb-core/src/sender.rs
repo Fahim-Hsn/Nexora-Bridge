@@ -15,6 +15,8 @@ use crate::router::{Action, ReturnReason, Router};
 use crate::session::Session;
 use crate::{Link, Seen, HEARTBEAT, PEER_TIMEOUT};
 
+/// Time between pings until the peer answers.
+const FIRST_PING: Duration = Duration::from_millis(100);
 /// Size of the capture → router channel.
 pub const CHANNEL_CAPACITY: usize = 1024;
 
@@ -46,7 +48,9 @@ pub fn run(
             let t = now.duration_since(start).as_micros() as u64;
             // Errors mean "nobody is listening"; the missing pong says the same.
             let _ = net.send(&Msg::Ping { t });
-            next_ping = now + HEARTBEAT;
+            // While the peer is away the first ping after a reconnect should not wait. Without
+            // a connection nothing is sent.
+            next_ping = now + if was_alive { HEARTBEAT } else { FIRST_PING };
         }
 
         // The peer reached this machine, so it can be reached too: do not sit out the backoff.

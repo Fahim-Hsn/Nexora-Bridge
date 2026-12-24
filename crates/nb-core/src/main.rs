@@ -18,7 +18,7 @@ use nb_core::peers::{Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::target::Target;
-use nb_core::{sender, Link};
+use nb_core::{logs, sender, Link};
 use nb_net::{Allow, Announcement, Discovery, Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{InputInjector, ScreenInfo};
 
@@ -32,11 +32,20 @@ fn main() -> anyhow::Result<()> {
         Err(e) => anyhow::bail!("{e}\n\n{}", args::USAGE),
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let logs = logs::init(nb_core::config::dir().map(|dir| dir.join("logs")))?;
+    logs.dump_on_panic();
+    let result = run(args);
+    match &result {
+        Ok(()) => tracing::info!("stopped"),
+        Err(e) => {
+            tracing::error!("stopped: {e:#}");
+            logs.dump(&format!("{e:?}"));
+        }
+    }
+    result
+}
+
+fn run(args: args::Args) -> anyhow::Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         proto = nb_protocol::PROTO_VERSION,
@@ -81,7 +90,6 @@ fn main() -> anyhow::Result<()> {
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
-    tracing::info!("stopped");
     Ok(())
 }
 
