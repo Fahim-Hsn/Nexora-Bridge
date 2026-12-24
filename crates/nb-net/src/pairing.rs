@@ -12,7 +12,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use nb_protocol::PROTO_VERSION;
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use quinn::{
+    Connection, ConnectionError, Endpoint, ReadError, ReadExactError, RecvStream, SendStream,
+    VarInt,
+};
 use tokio::time::{sleep, timeout_at, Instant};
 
 use crate::identity::{DeviceId, Identity, CERT_NAME};
@@ -25,6 +28,9 @@ const LABEL: &[u8] = b"EXPORTER-nexora-bridge-pairing";
 const RETRY: Duration = Duration::from_millis(500);
 const YES: u8 = 1;
 const NO: u8 = 2;
+/// Close codes: pairing ended normally, or this side stopped waiting for an answer.
+const DONE: VarInt = VarInt::from_u32(0);
+const GAVE_UP: VarInt = VarInt::from_u32(1);
 
 /// Pairing has its own ALPN, so it never meets a running daemon by mistake.
 fn alpn() -> Vec<u8> {
@@ -60,8 +66,16 @@ pub enum PairError {
     DeclinedHere,
     #[error("the code was not confirmed on the other computer")]
     DeclinedThere,
-    #[error("no answer from the other computer in time")]
+    #[error("no answer from the other computer in time: run --pair again on both computers")]
     NoAnswer,
+    #[error(
+        "the answer came too late: run --pair again on both computers and answer within the time"
+    )]
+    AnsweredLate,
+    #[error(
+        "the other computer stopped waiting for this answer: run --pair again on both computers"
+    )]
+    TheyGaveUp,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -75,12 +89,14 @@ pub struct Paired {
 
 /// Pair with the computer at `peer`, which must run this at the same time. `confirm` shows
 /// the code and the other device's ID and returns the user's answer; it may block.
-/// `port` is the local UDP port, normally the daemon's.
+/// `port` is the local UDP port, normally the daemon's. `time_limit` is for finding the
+/// other computer; both answers must then come within `answer_time` after the code shows.
 pub fn pair<F>(
     identity: &Identity,
     port: u16,
     peer: SocketAddr,
     time_limit: Duration,
+    answer_time: Duration,
     confirm: F,
 ) -> Result<Paired, PairError>
 where
@@ -89,7 +105,14 @@ where
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(pair_async(identity, port, peer, time_limit, confirm))
+    runtime.block_on(pair_async(
+        identity,
+        port,
+        peer,
+        time_limit,
+        answer_time,
+        confirm,
+    ))
 }
 
 async fn pair_async<F>(
@@ -97,6 +120,7 @@ async fn pair_async<F>(
     port: u16,
     peer: SocketAddr,
     time_limit: Duration,
+    answer_time: Duration,
     confirm: F,
 ) -> Result<Paired, PairError>
 where
@@ -134,31 +158,71 @@ where
         .map_err(|_| io::Error::other("TLS exporter failed"))?;
     let code = Code::from_secret(&secret);
     let id = key.device_id();
+
+    // The answers get their own time, from the moment the code is shown: comparing two
+    // screens must not depend on how long the computers took to find each other.
+    let answer_deadline = Instant::now() + answer_time;
+    // Read the other answer while this user decides, so that a late one is noticed.
+    let theirs = tokio::spawn(async move {
+        let mut theirs = [0];
+        timeout_at(answer_deadline, recv.read_exact(&mut theirs))
+            .await
+            .map(|read| read.map(|()| theirs[0]))
+    });
     let yes = tokio::task::spawn_blocking(move || confirm(code, id))
         .await
         .map_err(io::Error::other)?;
+    let in_time = Instant::now() <= answer_deadline;
+    // Whether the other side stopped waiting before our answer arrived. Its yes may
+    // have arrived here already, but then it pairs with nobody, so neither may we.
+    let mut too_late_there = false;
+    if in_time {
+        // A failed write shows up below: the connection is gone.
+        let _ = send.write_all(&[if yes { YES } else { NO }]).await;
+        let _ = send.finish();
+        // Completes once the other side has acknowledged the answer, or the connection
+        // is gone.
+        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+        too_late_there = conn
+            .close_reason()
+            .is_some_and(|e| closed_because_it_gave_up(&e));
+    }
+    let theirs = theirs.await.map_err(io::Error::other)?;
 
-    send.write_all(&[if yes { YES } else { NO }])
-        .await
-        .map_err(io::Error::other)?;
-    let _ = send.finish();
-    let mut theirs = [0];
-    let answered = timeout_at(deadline, recv.read_exact(&mut theirs)).await;
-    // Let our answer arrive before the connection closes.
-    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-    conn.close(0u32.into(), b"done");
+    let result = if !in_time {
+        Err(if yes {
+            PairError::AnsweredLate
+        } else {
+            PairError::DeclinedHere
+        })
+    } else {
+        match theirs {
+            _ if !yes => Err(PairError::DeclinedHere),
+            _ if too_late_there => Err(PairError::TheyGaveUp),
+            Ok(Ok(YES)) => Ok(Paired { key, addr: peer }),
+            Ok(Ok(_)) => Err(PairError::DeclinedThere),
+            Ok(Err(e)) if gave_up(&e) => Err(PairError::TheyGaveUp),
+            // The other side closed without a yes, for example with Ctrl+C.
+            Ok(Err(_)) => Err(PairError::DeclinedThere),
+            Err(_) => Err(PairError::NoAnswer),
+        }
+    };
+    let reason = match result {
+        Err(PairError::AnsweredLate | PairError::NoAnswer) => GAVE_UP,
+        _ => DONE,
+    };
+    conn.close(reason, b"");
     let _ = tokio::time::timeout(Duration::from_millis(300), endpoint.wait_idle()).await;
+    result
+}
 
-    if !yes {
-        return Err(PairError::DeclinedHere);
-    }
-    match answered {
-        Ok(Ok(())) if theirs[0] == YES => Ok(Paired { key, addr: peer }),
-        Ok(Ok(())) => Err(PairError::DeclinedThere),
-        // The other side closed without a yes.
-        Ok(Err(_)) => Err(PairError::DeclinedThere),
-        Err(_) => Err(PairError::NoAnswer),
-    }
+/// Whether the other side closed because it stopped waiting for our answer.
+fn gave_up(e: &ReadExactError) -> bool {
+    matches!(e, ReadExactError::ReadError(ReadError::ConnectionLost(e)) if closed_because_it_gave_up(e))
+}
+
+fn closed_because_it_gave_up(e: &ConnectionError) -> bool {
+    matches!(e, ConnectionError::ApplicationClosed(c) if c.error_code == GAVE_UP)
 }
 
 /// The address this computer uses to reach `peer`. Sends nothing.
@@ -243,9 +307,25 @@ mod tests {
         )
     }
 
+    /// How one side answers: yes or no, after how long, and how long it waits for the other.
+    #[derive(Clone, Copy)]
+    struct Side {
+        yes: bool,
+        after: Duration,
+        answer_time: Duration,
+    }
+
+    fn says(yes: bool) -> Side {
+        Side {
+            yes,
+            after: Duration::ZERO,
+            answer_time: LIMIT,
+        }
+    }
+
     /// Pair two identities on loopback; returns both results and the codes shown.
     fn run(
-        answers: (bool, bool),
+        sides: (Side, Side),
     ) -> (
         Result<Paired, PairError>,
         Result<Paired, PairError>,
@@ -253,20 +333,22 @@ mod tests {
     ) {
         let (pa, pb) = ports();
         let shown = Arc::new(Mutex::new(Vec::new()));
-        let side = |port, peer, answer| {
+        let side = |port, peer, side: Side| {
             let shown = shown.clone();
             std::thread::spawn(move || {
                 let id = Identity::ephemeral().unwrap();
                 let key = PeerKey(id.public_key().try_into().unwrap());
-                let result = pair(&id, port, (LOCAL, peer).into(), LIMIT, move |code, _| {
+                let peer = (LOCAL, peer).into();
+                let result = pair(&id, port, peer, LIMIT, side.answer_time, move |code, _| {
                     shown.lock().unwrap().push(code);
-                    answer
+                    std::thread::sleep(side.after);
+                    side.yes
                 });
                 (key, result)
             })
         };
-        let a = side(pa, pb, answers.0);
-        let b = side(pb, pa, answers.1);
+        let a = side(pa, pb, sides.0);
+        let b = side(pb, pa, sides.1);
         let ((ka, ra), (kb, rb)) = (a.join().unwrap(), b.join().unwrap());
         if let (Ok(ra), Ok(rb)) = (&ra, &rb) {
             assert_eq!(ra.key, kb, "a got b's key");
@@ -278,7 +360,7 @@ mod tests {
 
     #[test]
     fn both_screens_show_the_same_code_and_both_get_the_other_key() {
-        let (a, b, codes) = run((true, true));
+        let (a, b, codes) = run((says(true), says(true)));
         assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
         assert_eq!(codes.len(), 2);
         assert_eq!(codes[0], codes[1]);
@@ -286,9 +368,46 @@ mod tests {
 
     #[test]
     fn a_no_on_either_side_pairs_nobody() {
-        let (a, b, _) = run((true, false));
+        let (a, b, _) = run((says(true), says(false)));
         assert!(matches!(a, Err(PairError::DeclinedThere)), "{a:?}");
         assert!(matches!(b, Err(PairError::DeclinedHere)), "{b:?}");
+    }
+
+    #[test]
+    fn the_answer_time_starts_when_the_code_shows() {
+        // Both wait 1 s before answering, and have 2 s for it: enough, however long the
+        // computers took to find each other.
+        let slow = Side {
+            yes: true,
+            after: Duration::from_secs(1),
+            answer_time: Duration::from_secs(2),
+        };
+        let (a, b, _) = run((slow, slow));
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_late_answer_is_named_on_both_sides() {
+        let quick = Side {
+            answer_time: Duration::from_millis(300),
+            ..says(true)
+        };
+        // This one has time, but the other side stops waiting before it answers.
+        let late = Side {
+            after: Duration::from_millis(1200),
+            ..says(true)
+        };
+        let (a, b, _) = run((quick, late));
+        assert!(matches!(a, Err(PairError::NoAnswer)), "{a:?}");
+        assert!(matches!(b, Err(PairError::TheyGaveUp)), "{b:?}");
+        // Here the slow side's own time runs out too.
+        let late = Side {
+            answer_time: Duration::from_millis(300),
+            ..late
+        };
+        let (a, b, _) = run((quick, late));
+        assert!(matches!(a, Err(PairError::NoAnswer)), "{a:?}");
+        assert!(matches!(b, Err(PairError::AnsweredLate)), "{b:?}");
     }
 
     #[test]
@@ -297,7 +416,7 @@ mod tests {
         let id = Identity::ephemeral().unwrap();
         let limit = Duration::from_millis(800);
         let peer = (LOCAL, pb).into();
-        let result = pair(&id, pa, peer, limit, |_, _| true);
+        let result = pair(&id, pa, peer, limit, LIMIT, |_, _| true);
         assert!(
             matches!(result, Err(PairError::NoConnection(_))),
             "{result:?}"
