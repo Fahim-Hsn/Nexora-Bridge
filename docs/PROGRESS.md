@@ -29,8 +29,8 @@ Current branch: feat/v0.3-quic
 
 ## v0.3 tasks
 - [x] [any] QUIC (`quinn`): control stream + datagrams; replaces UDP — `nb-net/src/quic.rs`, see DECISIONS 2026-12-25; one connection per direction, reconnects every 0.5 s, version in the ALPN. Loopback against a dry-run daemon (release, macOS): p50 0.43 ms, p99 1.2–1.4 ms, nothing lost (UDP had p50 0.20, p99 0.6–0.8); RSS 9 MB. Not yet tried between the real machines or built with the MSYS2 toolchain
-- [ ] [any] Ed25519 device identity
-- [ ] [mac] Device key in the Keychain
+- [x] [any] Ed25519 device identity — `nb-net/src/identity.rs`: key made on first start, PKCS#8 in the `SecretStore` as "device-key", device ID = first 16 bytes of SHA-256 of the public key; the QUIC receiver presents a certificate made with it. Checked on the Mac: two daemon starts show the same device ID
+- [x] [mac] Device key in the Keychain — `MacSecretStore` (`nb-platform-mac/src/secrets.rs`), generic password, service "NexoraBridge"; real Keychain round trip passes (`cargo test -p nb-platform-mac --lib -- --ignored keychain`). macOS asks for access once per new build (DECISIONS)
 - [x] [win] Device key protected with DPAPI — `WinSecretStore` (`nb-platform-win/src/secrets.rs`) behind the new `SecretStore` trait: one file per secret in `%APPDATA%\NexoraBridge`, `CryptProtectData` for the current user plus app-specific entropy; round trip, tampering and wrong entropy tested on Windows. Not used yet: the identity module will store the key with it
 - [ ] [any] PIN pairing (6-digit code from the TLS exporter), custom rustls verifier pinning the peer key, `peers.toml`
 - [ ] [any] mDNS (`mdns-sd`) `_nexora-bridge._udp.local`, find peers by device ID, fall back to the last known IP — `nb-net/src/discovery.rs` announces and browses (TXT: id, name, os, proto; instance name = device ID); two daemons on one Windows PC find each other in under 2 s and notice a goodbye. Open: use it from the daemon, the last known IP, a test between the real machines
