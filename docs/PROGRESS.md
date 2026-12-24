@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.3
-Current branch: feat/v0.3-quic
+Current milestone: v0.4
+Current branch: feat/v0.4-reliability
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -36,12 +36,21 @@ Current branch: feat/v0.3-quic
 - [x] [any] mDNS (`mdns-sd`) `_nexora-bridge._udp.local`, find peers by device ID, fall back to the last known IP — `nb-net/src/discovery.rs` announces and browses (TXT: id, name, os, proto; instance name = device ID); two daemons on one Windows PC find each other in under 2 s and notice a goodbye. The daemon announces itself with `--link`, `--peer` and `--listen --allow`; the sender asks before every connection attempt for the address (mDNS → the IP on the command line → the last known IP in `peers.toml`), and a new address is written to `peers.toml` on a thread of its own. `--link` and `--peer` work without an IP when one computer is paired. Tested on loopback (a resolver that changes its answer is followed). Real machines 2026-12-25: `--link` without an IP on both, the Windows daemon found `Fahims-MacBook` at 192.168.0.12 within 1 s
 - [x] 🧑 Pair once, restart the router / change the IP → reconnects by itself — Fahim, 2026-12-25: everything works, and after a router restart both daemons connected again by themselves (Windows log: lost 20:06:01 UTC, connected again 20:09:55 and 20:09:57 while the router came back, 20 edge returns, no errors). Changed IP, 2026-12-25, both daemons on 9e0f13e: Fahim gave the Mac 192.168.0.50 by hand; the Windows log shows the connection lost at 20:22:28 UTC, mDNS reporting the new address at 20:22:32, `peers.toml` updated, and both directions connected again at 20:22:33
 
+## v0.4 tasks
+- [ ] [any] Session state machine exactly as in ARCHITECTURE.md, every transition logged with its reason
+- [ ] [any] Heartbeat 500 ms, 2 s timeout, backoff 0.5/1/2/5 s
+- [ ] [mac] Wake handling (NSWorkspaceDidWakeNotification), permission polling
+- [ ] [win] Suspend/resume handling, hook watchdog
+- [ ] [any] `tracing` logs, daily rotation (7 days / 20 MB), 5000-event ring buffer; keystrokes never logged
+- [ ] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s
+- [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time
+
 ## Waiting for Fahim
 Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-v0.3 is complete: gate passed, pairing time limit and partial mDNS answers fixed. The PR to `main` waits for Fahim. After the merge: v0.4 (reliability) on `feat/v0.4-reliability`.
+v0.3 merged into `main` (PR #3, 2026-12-25). v0.4 started on `feat/v0.4-reliability`.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
