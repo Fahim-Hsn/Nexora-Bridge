@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.2
-Current branch: feat/v0.2-keyboard
+Current milestone: v0.3
+Current branch: feat/v0.3-quic
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -27,12 +27,21 @@ Current branch: feat/v0.2-keyboard
 - [x] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll — `injector.rs`; exact cursor movement tested live, keys and clicks not yet with the real Mac
 - [x] 🧑 One hour of real use both ways, zero stuck keys — Fahim, 2026-12-24: no stuck keys. Mac log 14:47–16:25 UTC: 19 switches Mac → Windows (16 back over the edge, 3 by hotkey), 22 visits Windows → Mac, no errors; it ends with `peer lost` when the test was over
 
+## v0.3 tasks
+- [ ] [any] QUIC (`quinn`): control stream + datagrams; replaces UDP
+- [ ] [any] Ed25519 device identity
+- [ ] [mac] Device key in the Keychain
+- [ ] [win] Device key protected with DPAPI
+- [ ] [any] PIN pairing (6-digit code from the TLS exporter), custom rustls verifier pinning the peer key, `peers.toml`
+- [ ] [any] mDNS (`mdns-sd`) `_nexora-bridge._udp.local`, find peers by device ID, fall back to the last known IP
+- [ ] 🧑 Pair once, restart the router / change the IP → reconnects by itself
+
 ## Waiting for Fahim
 Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-v0.2 is complete; the PR to `main` waits for Fahim. After the merge: v0.3 (QUIC) on `feat/v0.3-quic`, starting with the `[any]` tasks.
+v0.2 merged into `main` (PR #2, 2026-12-25). v0.3 started on `feat/v0.3-quic`.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
