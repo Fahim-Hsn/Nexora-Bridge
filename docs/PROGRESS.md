@@ -33,7 +33,7 @@ Current branch: feat/v0.3-quic
 - [ ] [mac] Device key in the Keychain
 - [x] [win] Device key protected with DPAPI — `WinSecretStore` (`nb-platform-win/src/secrets.rs`) behind the new `SecretStore` trait: one file per secret in `%APPDATA%\NexoraBridge`, `CryptProtectData` for the current user plus app-specific entropy; round trip, tampering and wrong entropy tested on Windows. Not used yet: the identity module will store the key with it
 - [ ] [any] PIN pairing (6-digit code from the TLS exporter), custom rustls verifier pinning the peer key, `peers.toml`
-- [ ] [any] mDNS (`mdns-sd`) `_nexora-bridge._udp.local`, find peers by device ID, fall back to the last known IP
+- [ ] [any] mDNS (`mdns-sd`) `_nexora-bridge._udp.local`, find peers by device ID, fall back to the last known IP — `nb-net/src/discovery.rs` announces and browses (TXT: id, name, os, proto; instance name = device ID); two daemons on one Windows PC find each other in under 2 s and notice a goodbye. Open: use it from the daemon, the last known IP, a test between the real machines
 - [ ] 🧑 Pair once, restart the router / change the IP → reconnects by itself
 
 ## Waiting for Fahim

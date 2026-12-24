@@ -15,6 +15,7 @@ quinn.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 bytes.workspace = true
+mdns-sd.workspace = true
 ring.workspace = true
 thiserror.workspace = true
 nb-platform.workspace = true
