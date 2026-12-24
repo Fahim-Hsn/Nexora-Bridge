@@ -13,6 +13,7 @@ use nb_protocol::Msg;
 use crate::config::Remap;
 use crate::held::{Held, KEY_LIMIT};
 use crate::layout::{Edge, Side};
+use crate::session::Session;
 use crate::{Link, PEER_TIMEOUT};
 
 /// Socket timeout for [`serve`]: how often it looks at `stop` and the heartbeat.
@@ -42,6 +43,7 @@ pub struct Receiver<I, S> {
     strays: Option<u32>,
     link: Arc<Link>,
     last_heard: Option<Instant>,
+    session: Session,
     inject_failed: bool,
 }
 
@@ -60,6 +62,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             strays: Some(0),
             link: Arc::default(),
             last_heard: None,
+            session: Session::new("incoming", Instant::now()),
             inject_failed: false,
         }
     }
@@ -89,9 +92,11 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         if new_session {
             self.reset_session();
             self.release_all("sender started");
+            self.session.deactivate(now, "the peer started again");
+            self.link.peer_dialed.fetch_add(1, Ordering::SeqCst);
         }
         if self.last_heard.replace(now).is_none() {
-            tracing::info!("peer connected");
+            self.session.connected(now, "the peer answers");
         }
         let result = match *msg {
             Msg::Motion { dx, dy, .. } => {
@@ -116,7 +121,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             }
             Msg::Enter { y, seq, .. } => {
                 self.release_all("control entered");
-                tracing::info!("control entered this machine");
+                self.session.activate(now, "the peer took control");
                 self.strays = None;
                 let edge = Edge::of(&self.screens.displays(), self.side);
                 self.set_control(edge.map(|e| (seq, e)));
@@ -131,7 +136,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             Msg::Leave { .. } => {
                 self.set_control(None);
                 self.release_all("control left");
-                tracing::info!("control left this machine");
+                self.session.deactivate(now, "the peer took its input back");
                 Ok(())
             }
             Msg::ReleaseAll => {
@@ -197,10 +202,13 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             if silent > PEER_TIMEOUT {
                 self.last_heard = None;
                 self.reset_session();
-                tracing::warn!(silent_ms = silent.as_millis() as u64, "peer lost");
+                let ms = silent.as_millis();
+                self.session
+                    .lost(now, format_args!("nothing heard for {ms} ms"));
                 self.release_all("peer lost");
             }
         }
+        self.session.tick(now);
     }
 
     pub fn release_all(&mut self, reason: &str) {

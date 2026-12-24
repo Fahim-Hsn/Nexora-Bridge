@@ -37,8 +37,15 @@ use crate::trust::{PeerKey, Trust, Verifier};
 
 /// Messages waiting for the network thread. Same size as the capture channel.
 const QUEUE: usize = 1024;
-/// Time between connection attempts while the peer is not there.
-const RETRY: Duration = Duration::from_millis(500);
+/// Waiting time after the first, second … failed connection attempt; the last one repeats.
+const BACKOFF: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+/// How often a waiting sender looks whether the peer has a new address.
+const LOOK: Duration = Duration::from_millis(500);
 /// Keeps the connection alive through routers that forget idle UDP flows.
 const KEEP_ALIVE: Duration = Duration::from_millis(500);
 /// Silence after which QUIC drops the connection. Same as the heartbeat timeout.
@@ -294,6 +301,7 @@ pub struct QuicSender {
     outbox: Outbox,
     connected: Arc<AtomicBool>,
     remote: Arc<Mutex<Option<SocketAddr>>>,
+    hurry: Arc<Hurry>,
     replies: Option<Receiver<Msg>>,
     // Last, so the thread stops before the channels go.
     _net: NetThread,
@@ -329,7 +337,9 @@ impl QuicSender {
         let wake = Arc::new(Notify::new());
         let connected = Arc::new(AtomicBool::new(false));
         let remote = Arc::new(Mutex::new(None));
+        let hurry = Arc::new(Hurry::default());
         let (w, c, r) = (wake.clone(), connected.clone(), remote.clone());
+        let h = hurry.clone();
         let (endpoint_tx, endpoint_rx) = bounded(1);
         let net = NetThread::spawn("net-send", move |shutdown| {
             Box::pin(async move {
@@ -353,6 +363,7 @@ impl QuicSender {
                     replies: reply_tx,
                     connected: c,
                     remote: r,
+                    hurry: h,
                 };
                 tokio::select! {
                     () = client.run() => {}
@@ -371,6 +382,7 @@ impl QuicSender {
             outbox: Outbox { queue, wake },
             connected,
             remote,
+            hurry,
             replies: Some(replies),
             _net: net,
         })
@@ -386,6 +398,17 @@ impl QuicSender {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Dial now instead of waiting for the next attempt. Does not touch a connection.
+    pub fn redial(&self) {
+        self.hurry.redial.notify_one();
+    }
+
+    /// Drop the connection, if there is one, and dial at once. For a connection that is
+    /// known to be dead, for example after sleep.
+    pub fn reconnect(&self) {
+        self.hurry.reconnect.notify_one();
     }
 
     /// The address of the current connection.
@@ -430,6 +453,13 @@ impl Replies {
     }
 }
 
+/// Ways to end a wait early.
+#[derive(Default)]
+struct Hurry {
+    redial: Notify,
+    reconnect: Notify,
+}
+
 struct Client {
     endpoint: Endpoint,
     ipv4: bool,
@@ -439,13 +469,36 @@ struct Client {
     replies: Sender<Msg>,
     connected: Arc<AtomicBool>,
     remote: Arc<Mutex<Option<SocketAddr>>>,
+    hurry: Arc<Hurry>,
 }
 
 impl Client {
+    fn peer(&mut self) -> Option<SocketAddr> {
+        (self.resolve)().filter(|a| a.is_ipv4() == self.ipv4)
+    }
+
+    /// Wait before the next attempt, unless someone knows better or the peer turns up at
+    /// another address than `dialed`.
+    async fn wait(&mut self, time: Duration, dialed: Option<SocketAddr>) {
+        let end = tokio::time::Instant::now() + time;
+        loop {
+            let look = end.min(tokio::time::Instant::now() + LOOK);
+            tokio::select! {
+                () = tokio::time::sleep_until(look) => {}
+                () = self.hurry.redial.notified() => return,
+                () = self.hurry.reconnect.notified() => return,
+            }
+            if look == end || self.peer() != dialed {
+                return;
+            }
+        }
+    }
+
     async fn run(mut self) {
         let mut reported = false;
+        let mut failures = 0;
         loop {
-            let peer = (self.resolve)().filter(|a| a.is_ipv4() == self.ipv4);
+            let peer = self.peer();
             match peer {
                 None => {
                     if !reported {
@@ -453,7 +506,7 @@ impl Client {
                     }
                     reported = true;
                 }
-                Some(peer) => match self.session(peer).await {
+                Some(peer) => match self.session_or_hurry(peer).await {
                     Ok(()) => reported = false,
                     Err(e) => {
                         if !reported {
@@ -463,11 +516,27 @@ impl Client {
                     }
                 },
             }
-            self.connected.store(false, Ordering::SeqCst);
+            if self.connected.swap(false, Ordering::SeqCst) || peer.is_none() {
+                failures = 0;
+            }
             if let Ok(mut remote) = self.remote.lock() {
                 *remote = None;
             }
-            tokio::time::sleep(RETRY).await;
+            let time = BACKOFF[failures.min(BACKOFF.len() - 1)];
+            failures += 1;
+            self.wait(time, peer).await;
+        }
+    }
+
+    /// [`session`](Self::session), cut short by [`QuicSender::reconnect`].
+    async fn session_or_hurry(&self, peer: SocketAddr) -> io::Result<()> {
+        tokio::select! {
+            result = self.session(peer) => result,
+            () = self.hurry.reconnect.notified() => {
+                // Skips the wait that follows.
+                self.hurry.redial.notify_one();
+                Err(io::Error::other("reconnecting on request"))
+            }
         }
     }
 
@@ -912,6 +981,44 @@ mod tests {
         )
         .unwrap();
         assert!(tx.wait_connected(WAIT), "no reconnect");
+    }
+
+    #[test]
+    fn a_waiting_sender_can_be_hurried() {
+        let rx = QuicReceiver::bind(&id(), Trust::Any, Allow::Loopback, 0, WAIT).unwrap();
+        let addr = rx.local_addr().unwrap();
+        drop(rx);
+        let tx = QuicSender::connect(&id(), Trust::Any, addr).unwrap();
+        // Attempts take 2 s and start at 0 and 2.5 s; the next one would be at 5.5 s.
+        std::thread::sleep(Duration::from_millis(4600));
+        let _rx =
+            QuicReceiver::bind(&id(), Trust::Any, Allow::Loopback, addr.port(), WAIT).unwrap();
+        tx.redial();
+        assert!(
+            tx.wait_connected(Duration::from_millis(600)),
+            "still waiting"
+        );
+    }
+
+    #[test]
+    fn a_dead_connection_is_replaced_on_request() {
+        let (mut tx, mut rx) = pair();
+        tx.send(&Msg::ReleaseAll).unwrap();
+        next(&mut rx);
+        tx.reconnect();
+        let end = Instant::now() + WAIT;
+        while tx.is_connected() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(tx.wait_connected(Duration::from_secs(1)));
+        tx.send(&Msg::ReleaseAll).unwrap();
+        assert!(matches!(
+            next(&mut rx),
+            Incoming::Msg {
+                new_session: true,
+                ..
+            }
+        ));
     }
 
     #[test]

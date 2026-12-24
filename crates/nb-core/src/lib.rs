@@ -7,9 +7,10 @@ pub mod peers;
 pub mod receiver;
 pub mod router;
 pub mod sender;
+pub mod session;
 pub mod target;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 /// How often the sending side pings.
@@ -25,4 +26,7 @@ pub struct Link {
     /// Set by the router when the user wants to end that with this machine's own mouse or
     /// keyboard. Cleared by the receiver.
     pub hand_back: AtomicBool,
+    /// Counts how often the peer has connected to this machine. It is there then, so the other
+    /// direction need not wait for its next attempt.
+    pub peer_dialed: AtomicU32,
 }
