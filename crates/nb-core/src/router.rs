@@ -61,6 +61,8 @@ pub struct Router {
     /// Shared by motion and scroll, because the receiver drops late ones by one counter.
     datagram_seq: u16,
     switch_seq: u32,
+    /// Why control came back the last time.
+    returned: Option<ReturnReason>,
 }
 
 impl Router {
@@ -79,12 +81,18 @@ impl Router {
             last_motion: None,
             datagram_seq: 0,
             switch_seq: 0,
+            returned: None,
         }
     }
 
     /// Is the peer being controlled right now?
     pub fn is_remote(&self) -> bool {
         self.remote
+    }
+
+    /// Why control came back the last time, for the log.
+    pub fn last_return(&self) -> Option<ReturnReason> {
+        self.returned
     }
 
     /// Control never goes to a peer that does not answer, and comes back from one that
@@ -182,7 +190,7 @@ impl Router {
         out(Action::Send(Msg::Leave {
             seq: self.switch_seq,
         }));
-        tracing::info!(?reason, "control returned to this machine");
+        self.returned = Some(reason);
     }
 
     fn maybe_switch(&mut self, dx: i32, out: Out) {
@@ -212,7 +220,6 @@ impl Router {
             mods: 0,
             seq: self.switch_seq,
         }));
-        tracing::info!(reason = "edge", "control moved to the peer");
     }
 
     fn key(&mut self, hid: u16, down: bool, now: Instant, out: Out) {
