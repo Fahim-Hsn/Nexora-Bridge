@@ -21,6 +21,7 @@ use foreign_types::ForeignType;
 use nb_platform::{Button, InputCapture, Outbox, PlatformError, RawEvent, Result, Sent};
 use nb_protocol::keymap::hid_from_mac;
 
+use crate::cursor;
 use crate::keyboard::{modifier_is_down, HID_CAPS_LOCK};
 use crate::scroll::{NOTCH, PIXELS_PER_NOTCH};
 
@@ -54,6 +55,8 @@ struct Shared {
     park: AtomicU64,
     /// The next local movement may contain the length of a jump.
     jumped: AtomicBool,
+    /// The cursor is hidden; balances hide and show between threads.
+    hidden: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -65,6 +68,14 @@ impl Shared {
             }
         }
         self.grab.store(grab, Ordering::SeqCst);
+        if self.hidden.swap(grab, Ordering::SeqCst) != grab {
+            if grab {
+                cursor::hide();
+            } else {
+                let (x, y) = unpack(self.park.load(Ordering::SeqCst));
+                cursor::show_at(x, y);
+            }
+        }
     }
 
     fn move_cursor(&self, x: i32, y: i32) {
@@ -74,9 +85,9 @@ impl Shared {
         warp(x, y);
     }
 
-    /// Undo a movement of the cursor during a grab. Swallowing the event is not enough,
-    /// because the cursor moves before a tap sees it, and
-    /// `CGAssociateMouseAndMouseCursorPosition` works only for the app in the foreground.
+    /// Keep the position that the APIs report at the parking place during a grab, so the
+    /// edge logic and the injector see where the cursor will come back. The cursor on
+    /// screen moves anyway and is hidden instead, see [`cursor`].
     fn hold_cursor(&self) {
         let mut park = self.park.load(Ordering::SeqCst);
         loop {

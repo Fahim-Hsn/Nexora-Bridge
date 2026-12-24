@@ -3,6 +3,7 @@
 
 mod capture;
 mod clicks;
+mod cursor;
 mod injector;
 mod keyboard;
 mod lock;
