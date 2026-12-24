@@ -1,6 +1,6 @@
 [package]
 name = "nb-net"
-description = "Networking: v0.1 plain UDP, v0.3 QUIC + pairing + mDNS"
+description = "Networking: QUIC, pairing, mDNS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,13 @@ repository.workspace = true
 
 [dependencies]
 nb-protocol.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+bytes.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

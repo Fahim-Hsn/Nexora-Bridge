@@ -1,0 +1,864 @@
+//! QUIC transport (`quinn`), one connection per direction of control: the controlling
+//! side's [`QuicSender`] connects to the controlled side's [`QuicReceiver`].
+//!
+//! - Control messages (keys, buttons, `Enter`, `Leave` …) go over one bidirectional
+//!   stream, so they arrive once and in order. The controlled side writes its replies
+//!   (`Enter` back, `Leave`) on the other half of the same stream.
+//! - Motion, scroll, `Ping` and `Pong` go as unreliable datagrams; late ones are dropped.
+//!
+//! Each side runs QUIC on its own thread with a small tokio runtime. The router and the
+//! receiver talk to it over channels, so they never wait for the network.
+//!
+//! Until pairing exists (v0.3), each start makes a new self-signed certificate and the
+//! client accepts any certificate: the traffic is encrypted but the peer is not
+//! verified. As before, the receiver only accepts one IP address.
+
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
+use nb_protocol::{Msg, MAX_MSG_LEN, PROTO_VERSION};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{
+    ClientConfig, Connection, ConnectionError, Endpoint, RecvStream, SendStream, ServerConfig,
+    TransportConfig, TransportErrorCode,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use tokio::sync::Notify;
+
+/// The name the certificate is made for. Not checked; the peer is found by IP.
+const SERVER_NAME: &str = "nexora-bridge";
+/// Messages waiting for the network thread. Same size as the capture channel.
+const QUEUE: usize = 1024;
+/// Time between connection attempts while the peer is not there.
+const RETRY: Duration = Duration::from_millis(500);
+/// Keeps the connection alive through routers that forget idle UDP flows.
+const KEEP_ALIVE: Duration = Duration::from_millis(500);
+/// Silence after which QUIC drops the connection. Same as the heartbeat timeout.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// TLS alert "no_application_protocol": the peer speaks another protocol version.
+const NO_APPLICATION_PROTOCOL: u8 = 120;
+
+/// The protocol version is part of the ALPN, so a mismatch fails the handshake.
+fn alpn() -> Vec<u8> {
+    format!("nexora-bridge/{PROTO_VERSION}").into_bytes()
+}
+
+/// Must this message arrive, in order?
+pub(crate) fn is_control(msg: &Msg) -> bool {
+    !matches!(
+        msg,
+        Msg::Motion { .. } | Msg::Scroll { .. } | Msg::Ping { .. } | Msg::Pong { .. }
+    )
+}
+
+/// What the router or receiver thread hands to the network thread.
+struct Outbox {
+    queue: Sender<Msg>,
+    wake: Arc<Notify>,
+}
+
+impl Outbox {
+    /// No allocation and no waiting.
+    fn push(&self, msg: &Msg) -> io::Result<()> {
+        match self.queue.try_send(msg.clone()) {
+            Ok(()) => {
+                self.wake.notify_one();
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => Err(ErrorKind::WouldBlock.into()),
+            Err(TrySendError::Disconnected(_)) => Err(ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
+/// The network thread and how to stop it.
+struct NetThread {
+    shutdown: Arc<Notify>,
+    stopped: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl NetThread {
+    fn spawn<F>(name: &str, task: F) -> io::Result<Self>
+    where
+        F: FnOnce(Arc<Notify>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            + Send
+            + 'static,
+    {
+        let shutdown = Arc::new(Notify::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready) = bounded(1);
+        let (s, done) = (shutdown.clone(), stopped.clone());
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                runtime.block_on(task(s));
+                done.store(true, Ordering::SeqCst);
+            })?;
+        ready
+            .recv()
+            .map_err(|_| io::Error::other("network thread stopped"))??;
+        Ok(Self {
+            shutdown,
+            stopped,
+            thread: Some(thread),
+        })
+    }
+
+    fn is_running(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for NetThread {
+    fn drop(&mut self) {
+        // `notify_one` keeps the signal if the task is not waiting right now.
+        self.shutdown.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn transport() -> Arc<TransportConfig> {
+    let mut t = TransportConfig::default();
+    t.keep_alive_interval(Some(KEEP_ALIVE));
+    // Two seconds always fit the limits of a QUIC varint.
+    t.max_idle_timeout(IDLE_TIMEOUT.try_into().ok());
+    Arc::new(t)
+}
+
+/// `ring`, not the default `aws-lc-rs`, which needs cmake and nasm to build on Windows.
+/// Deprecated because it has no post-quantum key exchange; between two devices on a LAN
+/// that is accepted for now.
+#[allow(deprecated)]
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn server_config() -> io::Result<ServerConfig> {
+    let cert =
+        rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()]).map_err(io::Error::other)?;
+    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .map_err(io::Error::other)?;
+    tls.alpn_protocols = vec![alpn()];
+    let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
+    let mut config = ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(transport());
+    Ok(config)
+}
+
+fn client_config() -> io::Result<ClientConfig> {
+    let provider = provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn()];
+    let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
+    let mut config = ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport());
+    Ok(config)
+}
+
+/// Accepts any certificate, but still checks that the peer owns its key. Replaced by a
+/// verifier that pins the paired peer's key in the pairing task.
+#[derive(Debug)]
+struct AnyCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.0.signature_verification_algorithms;
+        verify_tls12_signature(message, cert, dss, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.0.signature_verification_algorithms;
+        verify_tls13_signature(message, cert, dss, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Did the handshake fail because the peer speaks another protocol version?
+fn is_version_mismatch(e: &ConnectionError) -> bool {
+    let code = match e {
+        ConnectionError::TransportError(t) => t.code,
+        ConnectionError::ConnectionClosed(c) => c.error_code,
+        _ => return false,
+    };
+    code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL)
+}
+
+/// Write one control message: a length byte, then the message. No allocation.
+async fn write_frame(stream: &mut SendStream, msg: &Msg) -> io::Result<()> {
+    let mut buf = [0; 1 + MAX_MSG_LEN];
+    let n = nb_protocol::encode_into(msg, &mut buf[1..])
+        .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    buf[0] = n as u8;
+    stream.write_all(&buf[..=n]).await.map_err(io::Error::other)
+}
+
+/// Read the next control message. `Ok(None)`: the stream ended. A frame of length 0 is
+/// skipped; the client sends one to open the stream.
+async fn read_frame(stream: &mut RecvStream) -> io::Result<Option<Msg>> {
+    let mut buf = [0; MAX_MSG_LEN];
+    loop {
+        let mut len = [0];
+        match stream.read_exact(&mut len).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(_)) => return Ok(None),
+            Err(quinn::ReadExactError::ReadError(e)) => return Err(io::Error::other(e)),
+        }
+        let len = usize::from(len[0]);
+        if len == 0 {
+            continue;
+        }
+        let body = buf
+            .get_mut(..len)
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
+        stream.read_exact(body).await.map_err(io::Error::other)?;
+        return decode(body).map(Some);
+    }
+}
+
+/// Decode one message. Never panics.
+pub fn decode(bytes: &[u8]) -> io::Result<Msg> {
+    nb_protocol::decode(bytes).map_err(|_| ErrorKind::InvalidData.into())
+}
+
+/// Send a datagram. Allocates, but on the network thread.
+fn send_datagram(conn: &Connection, msg: &Msg) {
+    let mut buf = [0; MAX_MSG_LEN];
+    if let Ok(n) = nb_protocol::encode_into(msg, &mut buf) {
+        // A full buffer or a closed connection is the same as a lost packet.
+        let _ = conn.send_datagram(Bytes::copy_from_slice(&buf[..n]));
+    }
+}
+
+/// Drops motion and scroll that arrive after a newer one.
+#[derive(Debug, Default)]
+pub(crate) struct Late {
+    last: Option<u16>,
+}
+
+impl Late {
+    pub(crate) fn is_fresh(&mut self, msg: &Msg) -> bool {
+        let (Msg::Motion { seq, .. } | Msg::Scroll { seq, .. }) = *msg else {
+            return true;
+        };
+        // Wrapping comparison: "newer" means less than half the range ahead.
+        let newer = self
+            .last
+            .is_none_or(|last| (seq.wrapping_sub(last) as i16) > 0);
+        if newer {
+            self.last = Some(seq);
+        }
+        newer
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Controlling side
+
+/// Sends messages to one peer and reads its replies. Connects in the background and
+/// reconnects whenever the connection is lost.
+pub struct QuicSender {
+    outbox: Outbox,
+    connected: Arc<AtomicBool>,
+    replies: Option<Receiver<Msg>>,
+    // Last, so the thread stops before the channels go.
+    _net: NetThread,
+}
+
+impl QuicSender {
+    /// Returns at once; until the peer answers, [`send`](Self::send) fails with
+    /// `NotConnected`.
+    pub fn connect(peer: SocketAddr) -> io::Result<Self> {
+        let any: SocketAddr = if peer.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let config = client_config()?;
+        let (queue, out) = bounded(QUEUE);
+        let (reply_tx, replies) = bounded(QUEUE);
+        let wake = Arc::new(Notify::new());
+        let connected = Arc::new(AtomicBool::new(false));
+        let (w, c) = (wake.clone(), connected.clone());
+        let (endpoint_tx, endpoint_rx) = bounded(1);
+        let net = NetThread::spawn("net-send", move |shutdown| {
+            Box::pin(async move {
+                let endpoint = match Endpoint::client(any) {
+                    Ok(mut endpoint) => {
+                        endpoint.set_default_client_config(config);
+                        let _ = endpoint_tx.send(Ok(()));
+                        endpoint
+                    }
+                    Err(e) => {
+                        let _ = endpoint_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let client = Client {
+                    endpoint: endpoint.clone(),
+                    peer,
+                    out,
+                    wake: w,
+                    replies: reply_tx,
+                    connected: c,
+                };
+                tokio::select! {
+                    () = client.run() => {}
+                    () = shutdown.notified() => {}
+                }
+                endpoint.close(0u32.into(), b"bye");
+                // Let the close reach the peer, so it does not wait for the idle timeout.
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+            })
+        })?;
+        endpoint_rx
+            .recv()
+            .map_err(|_| io::Error::other("network thread stopped"))??;
+        Ok(Self {
+            outbox: Outbox { queue, wake },
+            connected,
+            replies: Some(replies),
+            _net: net,
+        })
+    }
+
+    /// Send one message without waiting and without allocating.
+    pub fn send(&mut self, msg: &Msg) -> io::Result<()> {
+        if !self.connected.load(Ordering::SeqCst) {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        self.outbox.push(msg)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Wait until connected, for tools that send right away.
+    pub fn wait_connected(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        while !self.is_connected() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.is_connected()
+    }
+
+    /// The handle for reading replies on another thread. Only one exists.
+    pub fn replies(&mut self, timeout: Duration) -> io::Result<Replies> {
+        let rx = self
+            .replies
+            .take()
+            .ok_or_else(|| io::Error::other("replies are already taken"))?;
+        Ok(Replies { rx, timeout })
+    }
+}
+
+/// Reads the peer's replies (`Pong`, `Enter`, `Leave`).
+pub struct Replies {
+    rx: Receiver<Msg>,
+    timeout: Duration,
+}
+
+impl Replies {
+    /// Next reply, or `None` after the timeout.
+    pub fn recv(&self) -> Option<Msg> {
+        self.rx.recv_timeout(self.timeout).ok()
+    }
+}
+
+struct Client {
+    endpoint: Endpoint,
+    peer: SocketAddr,
+    out: Receiver<Msg>,
+    wake: Arc<Notify>,
+    replies: Sender<Msg>,
+    connected: Arc<AtomicBool>,
+}
+
+impl Client {
+    async fn run(self) {
+        let mut reported = false;
+        loop {
+            match self.session().await {
+                Ok(()) => reported = false,
+                Err(e) => {
+                    if !reported {
+                        tracing::debug!(peer = %self.peer, error = %e, "no QUIC connection");
+                    }
+                    reported = true;
+                }
+            }
+            self.connected.store(false, Ordering::SeqCst);
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+
+    /// One connection, until it is lost.
+    async fn session(&self) -> io::Result<()> {
+        let connecting = self
+            .endpoint
+            .connect(self.peer, SERVER_NAME)
+            .map_err(io::Error::other)?;
+        let conn = match connecting.await {
+            Ok(conn) => conn,
+            Err(e) if is_version_mismatch(&e) => {
+                tracing::error!(
+                    ours = PROTO_VERSION,
+                    "protocol version mismatch: update both sides"
+                );
+                return Err(io::Error::other(e));
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        };
+        let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+        // The peer only sees the stream once something is written on it.
+        send.write_all(&[0]).await.map_err(io::Error::other)?;
+        // Whatever waited from the last connection is stale now.
+        while self.out.try_recv().is_ok() {}
+        self.connected.store(true, Ordering::SeqCst);
+        tracing::debug!(peer = %self.peer, "QUIC connected");
+
+        let writer = async {
+            loop {
+                self.wake.notified().await;
+                while let Ok(msg) = self.out.try_recv() {
+                    if is_control(&msg) {
+                        write_frame(&mut send, &msg).await?;
+                    } else {
+                        send_datagram(&conn, &msg);
+                    }
+                }
+            }
+        };
+        let streamed = async {
+            while let Some(msg) = read_frame(&mut recv).await? {
+                let _ = self.replies.try_send(msg);
+            }
+            Ok::<(), io::Error>(())
+        };
+        let datagrams = async {
+            loop {
+                let bytes = conn.read_datagram().await.map_err(io::Error::other)?;
+                if let Ok(msg) = decode(&bytes) {
+                    let _ = self.replies.try_send(msg);
+                }
+            }
+        };
+        let result: io::Result<()> = tokio::select! {
+            r = writer => r,
+            r = streamed => r,
+            r = datagrams => r,
+        };
+        conn.close(0u32.into(), b"");
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Controlled side
+
+/// What [`QuicReceiver::recv`] returned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Incoming {
+    Msg {
+        msg: Msg,
+        from: SocketAddr,
+        /// The first message of a new connection: the sender has (re)started.
+        new_session: bool,
+    },
+    /// Nothing within the timeout.
+    Nothing,
+    /// A connection attempt from an address that is not allowed.
+    Rejected(IpAddr),
+    /// The peer speaks another protocol version.
+    WrongVersion,
+}
+
+/// Accepts one connection at a time, from one allowed IP address. A new connection
+/// replaces the old one, because the sender must have restarted.
+pub struct QuicReceiver {
+    incoming: Receiver<Incoming>,
+    timeout: Duration,
+    outbox: Outbox,
+    local: SocketAddr,
+    net: NetThread,
+}
+
+impl QuicReceiver {
+    /// With a loopback `allowed` address only this computer can reach the socket.
+    pub fn bind(allowed: IpAddr, port: u16, timeout: Duration) -> io::Result<Self> {
+        let local: IpAddr = match allowed {
+            ip if ip.is_loopback() => ip,
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let config = server_config()?;
+        let (incoming_tx, incoming) = bounded(QUEUE);
+        let (queue, out) = bounded(QUEUE);
+        let wake = Arc::new(Notify::new());
+        let w = wake.clone();
+        let (bound_tx, bound) = bounded(1);
+        let net = NetThread::spawn("net-recv", move |shutdown| {
+            Box::pin(async move {
+                let endpoint = match Endpoint::server(config, (local, port).into()) {
+                    Ok(endpoint) => endpoint,
+                    Err(e) => {
+                        let _ = bound_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = bound_tx.send(endpoint.local_addr());
+                let server = Server {
+                    allowed,
+                    incoming: incoming_tx,
+                    current: Arc::default(),
+                    sessions: AtomicU64::new(0),
+                };
+                tokio::select! {
+                    () = server.run(&endpoint, out, w) => {}
+                    () = shutdown.notified() => {}
+                }
+                endpoint.close(0u32.into(), b"bye");
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+            })
+        })?;
+        let local = bound
+            .recv()
+            .map_err(|_| io::Error::other("network thread stopped"))??;
+        Ok(Self {
+            incoming,
+            timeout,
+            outbox: Outbox { queue, wake },
+            local,
+            net,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    /// The next message, or `Nothing` after the timeout.
+    pub fn recv(&mut self) -> io::Result<Incoming> {
+        match self.incoming.recv_timeout(self.timeout) {
+            Ok(incoming) => Ok(incoming),
+            Err(RecvTimeoutError::Timeout) if self.net.is_running() => Ok(Incoming::Nothing),
+            Err(_) => Err(io::Error::other("the network thread stopped")),
+        }
+    }
+
+    /// Reply to the connected peer. `to` is where the message came from; replies always
+    /// go to the current connection.
+    pub fn reply(&self, _to: SocketAddr, msg: &Msg) -> io::Result<()> {
+        self.outbox.push(msg)
+    }
+}
+
+/// The connection that replies go to.
+type Current = Arc<Mutex<Option<(u64, Connection, Arc<tokio::sync::Mutex<SendStream>>)>>>;
+
+struct Server {
+    allowed: IpAddr,
+    incoming: Sender<Incoming>,
+    current: Current,
+    sessions: AtomicU64,
+}
+
+impl Server {
+    async fn run(&self, endpoint: &Endpoint, out: Receiver<Msg>, wake: Arc<Notify>) {
+        let replies = async {
+            loop {
+                wake.notified().await;
+                while let Ok(msg) = out.try_recv() {
+                    self.send_reply(&msg).await;
+                }
+            }
+        };
+        let accept = async {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Some(attempt) = endpoint.accept().await {
+                let ip = attempt.remote_address().ip();
+                if ip != self.allowed {
+                    let _ = self.incoming.try_send(Incoming::Rejected(ip));
+                    attempt.ignore();
+                    continue;
+                }
+                let id = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                let incoming = self.incoming.clone();
+                let current = self.current.clone();
+                connections.spawn(serve_connection(attempt, id, incoming, current));
+                // Forget the tasks that ended.
+                while connections.try_join_next().is_some() {}
+            }
+        };
+        tokio::select! {
+            () = replies => {}
+            () = accept => {}
+        }
+    }
+
+    async fn send_reply(&self, msg: &Msg) {
+        let current = self.current.lock().ok().and_then(|c| c.clone());
+        let Some((_, conn, stream)) = current else {
+            return;
+        };
+        if is_control(msg) {
+            let mut stream = stream.lock().await;
+            // A failure closes the connection, which the reader notices.
+            let _ = write_frame(&mut stream, msg).await;
+        } else {
+            send_datagram(&conn, msg);
+        }
+    }
+}
+
+async fn serve_connection(
+    attempt: quinn::Incoming,
+    id: u64,
+    incoming: Sender<Incoming>,
+    current: Current,
+) {
+    let from = attempt.remote_address();
+    let conn = match attempt.await {
+        Ok(conn) => conn,
+        Err(e) if is_version_mismatch(&e) => {
+            let _ = incoming.try_send(Incoming::WrongVersion);
+            return;
+        }
+        Err(e) => {
+            tracing::debug!(%from, error = %e, "QUIC handshake failed");
+            return;
+        }
+    };
+    let Ok((send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let send = Arc::new(tokio::sync::Mutex::new(send));
+    let old = current
+        .lock()
+        .ok()
+        .and_then(|mut c| c.replace((id, conn.clone(), send)));
+    if let Some((_, old, _)) = old {
+        old.close(0u32.into(), b"replaced");
+    }
+    let new_session = AtomicBool::new(true);
+    let deliver = |msg: Msg| {
+        let new_session = new_session.swap(false, Ordering::SeqCst);
+        let _ = incoming.try_send(Incoming::Msg {
+            msg,
+            from,
+            new_session,
+        });
+    };
+    let streamed = async {
+        while let Ok(Some(msg)) = read_frame(&mut recv).await {
+            deliver(msg);
+        }
+    };
+    let datagrams = async {
+        let mut late = Late::default();
+        while let Ok(bytes) = conn.read_datagram().await {
+            if let Ok(msg) = decode(&bytes) {
+                if late.is_fresh(&msg) {
+                    deliver(msg);
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = streamed => {}
+        () = datagrams => {}
+    }
+    conn.close(0u32.into(), b"");
+    if let Ok(mut c) = current.lock() {
+        if c.as_ref().is_some_and(|(cur, _, _)| *cur == id) {
+            *c = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nb_protocol::Button;
+
+    const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn pair() -> (QuicSender, QuicReceiver) {
+        let rx = QuicReceiver::bind(LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let tx = QuicSender::connect(rx.local_addr().unwrap()).unwrap();
+        assert!(tx.wait_connected(WAIT), "no connection");
+        (tx, rx)
+    }
+
+    /// The next message, skipping timeouts.
+    fn next(rx: &mut QuicReceiver) -> Incoming {
+        let end = Instant::now() + WAIT;
+        loop {
+            match rx.recv().unwrap() {
+                Incoming::Nothing if Instant::now() < end => {}
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn control_messages_arrive_once_and_in_order() {
+        let (mut tx, mut rx) = pair();
+        let press = |down| Msg::Button {
+            btn: Button::Left,
+            down,
+        };
+        for down in [true, false, true, false] {
+            tx.send(&press(down)).unwrap();
+        }
+        for (i, down) in [true, false, true, false].into_iter().enumerate() {
+            assert!(matches!(
+                next(&mut rx),
+                Incoming::Msg { msg, new_session, .. } if msg == press(down) && new_session == (i == 0)
+            ));
+        }
+        assert_eq!(rx.recv().unwrap(), Incoming::Nothing);
+    }
+
+    #[test]
+    fn ping_gets_its_pong_and_control_replies_come_back() {
+        let (mut tx, mut rx) = pair();
+        let replies = tx.replies(WAIT).unwrap();
+        tx.send(&Msg::Ping { t: 5 }).unwrap();
+        let Incoming::Msg { from, .. } = next(&mut rx) else {
+            panic!("no ping");
+        };
+        rx.reply(from, &Msg::Pong { t: 5 }).unwrap();
+        assert_eq!(replies.recv(), Some(Msg::Pong { t: 5 }));
+        rx.reply(from, &Msg::Leave { seq: 0 }).unwrap();
+        assert_eq!(replies.recv(), Some(Msg::Leave { seq: 0 }));
+    }
+
+    #[test]
+    fn a_restarted_sender_starts_a_new_session() {
+        let (tx, mut rx) = pair();
+        drop(tx);
+        let mut tx = QuicSender::connect(rx.local_addr().unwrap()).unwrap();
+        assert!(tx.wait_connected(WAIT));
+        tx.send(&Msg::ReleaseAll).unwrap();
+        assert!(matches!(
+            next(&mut rx),
+            Incoming::Msg {
+                msg: Msg::ReleaseAll,
+                new_session: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_sender_reconnects_when_the_receiver_comes_back() {
+        let rx = QuicReceiver::bind(LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let tx = QuicSender::connect(addr).unwrap();
+        assert!(tx.wait_connected(WAIT));
+        drop(rx);
+        let end = Instant::now() + WAIT;
+        while tx.is_connected() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!tx.is_connected(), "the closed receiver was not noticed");
+        let _rx = QuicReceiver::bind(LOCAL, addr.port(), Duration::from_millis(300)).unwrap();
+        assert!(tx.wait_connected(WAIT), "no reconnect");
+    }
+
+    #[test]
+    fn sending_without_a_peer_fails_at_once() {
+        let mut tx = QuicSender::connect((LOCAL, 9).into()).unwrap();
+        let err = tx.send(&Msg::ReleaseAll).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn other_addresses_are_rejected() {
+        let allowed = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let mut rx = QuicReceiver::bind(allowed, 0, Duration::from_millis(300)).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let tx = QuicSender::connect((LOCAL, port).into()).unwrap();
+        assert_eq!(next(&mut rx), Incoming::Rejected(LOCAL));
+        assert!(!tx.is_connected());
+    }
+
+    #[test]
+    fn late_motion_is_dropped_across_wraparound() {
+        let motion = |seq| Msg::Motion { seq, dx: 1, dy: 1 };
+        let mut late = Late::default();
+        assert!(late.is_fresh(&motion(65535)));
+        assert!(late.is_fresh(&motion(0)));
+        assert!(!late.is_fresh(&motion(65534)));
+        assert!(!late.is_fresh(&motion(0)));
+        assert!(late.is_fresh(&Msg::Ping { t: 1 }));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn decode_never_panics(bytes in proptest::collection::vec(0u8..=255, 0..64)) {
+            let _ = decode(&bytes);
+        }
+    }
+}

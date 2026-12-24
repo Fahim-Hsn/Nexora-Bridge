@@ -16,7 +16,7 @@ use nb_core::layout::{Edge, PEER_SIDE};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
-use nb_net::{UdpReceiver, UdpSender};
+use nb_net::{QuicReceiver, QuicSender};
 use nb_platform::{InputInjector, ScreenInfo};
 
 fn main() -> anyhow::Result<()> {
@@ -87,7 +87,7 @@ fn listen(
     allow: IpAddr,
     config: &Config,
     dry_run: bool,
-) -> anyhow::Result<(UdpReceiver, LocalReceiver)> {
+) -> anyhow::Result<(QuicReceiver, LocalReceiver)> {
     let port = config.port;
     let held = Held::default();
     let injector: Box<dyn InputInjector> = if dry_run {
@@ -97,7 +97,7 @@ fn listen(
         release_on_panic(held.clone());
         injector
     };
-    let net = UdpReceiver::bind(allow, port, POLL)
+    let net = QuicReceiver::bind(allow, port, POLL)
         .with_context(|| format!("could not listen on UDP port {port}"))?;
     tracing::info!(%allow, port, dry_run, "listening");
     if allow.is_loopback() {
@@ -118,7 +118,7 @@ fn listen(
 fn control(ip: IpAddr, config: Config, link: &Link, stop: &AtomicBool) -> anyhow::Result<()> {
     let peer = SocketAddr::from((ip, config.port));
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
-    let mut net = UdpSender::connect(peer)?;
+    let mut net = QuicSender::connect(peer)?;
     let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
     let mut router = Router::new(edge, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
