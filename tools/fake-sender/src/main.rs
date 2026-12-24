@@ -7,7 +7,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use nb_net::{QuicSender, DEFAULT_PORT};
+use nb_net::{Identity, QuicSender, Trust, DEFAULT_PORT};
 use nb_protocol::{Button, Msg};
 
 const USAGE: &str = "\
@@ -38,7 +38,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let mut net = QuicSender::connect((peer, port).into())?;
+    let mut net = QuicSender::connect(&Identity::ephemeral()?, Trust::Any, (peer, port).into())?;
     if !net.wait_connected(Duration::from_secs(2)) {
         bail!("no answer from {peer}:{port}. Is `nexora-bridge-daemon --listen` running?");
     }

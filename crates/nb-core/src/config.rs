@@ -99,6 +99,11 @@ impl Config {
 
 /// Where the file belongs on this OS.
 pub fn path() -> Option<PathBuf> {
+    Some(dir()?.join(FILE))
+}
+
+/// The folder for config.toml and peers.toml.
+pub fn dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         PathBuf::from(std::env::var_os("APPDATA")?)
     } else {
@@ -109,7 +114,7 @@ pub fn path() -> Option<PathBuf> {
             home.join(".config")
         }
     };
-    Some(base.join(DIR).join(FILE))
+    Some(base.join(DIR))
 }
 
 /// A modifier in a hotkey. The left and the right key both count.

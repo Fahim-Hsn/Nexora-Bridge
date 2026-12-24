@@ -469,6 +469,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "rustls-webpki",
  "thiserror",
  "tokio",
  "tracing",

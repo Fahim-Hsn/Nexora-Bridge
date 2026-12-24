@@ -12,7 +12,7 @@ use nb_core::layout::{Edge, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
-use nb_net::{Identity, QuicReceiver, QuicSender};
+use nb_net::{Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{Button, Display, InputCapture, InputInjector, RawEvent, Result, ScreenInfo};
 
 const SCREEN: Display = Display {
@@ -108,12 +108,18 @@ fn switch_click_and_lose_the_peer() {
     let (stop_rx, stop_tx) = (AtomicBool::new(false), AtomicBool::new(false));
     let mut server = QuicReceiver::bind(
         &Identity::ephemeral().unwrap(),
+        Trust::Any,
         Ipv4Addr::LOCALHOST.into(),
         0,
         POLL,
     )
     .unwrap();
-    let mut client = QuicSender::connect(server.local_addr().unwrap()).unwrap();
+    let mut client = QuicSender::connect(
+        &Identity::ephemeral().unwrap(),
+        Trust::Any,
+        server.local_addr().unwrap(),
+    )
+    .unwrap();
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
 
     std::thread::scope(|s| {
@@ -223,6 +229,7 @@ fn both_machines_can_control_each_other() {
         .map(|_| {
             QuicReceiver::bind(
                 &Identity::ephemeral().unwrap(),
+                Trust::Any,
                 Ipv4Addr::LOCALHOST.into(),
                 0,
                 POLL,
@@ -253,7 +260,8 @@ fn both_machines_can_control_each_other() {
             let (f, stop) = (fake.clone(), &stop);
             s.spawn(move || serve(&mut net, &mut receiver, stop).unwrap());
             s.spawn(move || {
-                let mut client = QuicSender::connect(peer).unwrap();
+                let mut client =
+                    QuicSender::connect(&Identity::ephemeral().unwrap(), Trust::Any, peer).unwrap();
                 let mut router =
                     Router::new(Edge::of(&[SCREEN], side), Config::default().return_hotkeys);
                 sender::run(&mut client, &f, &events, &mut router, &link, stop).unwrap();

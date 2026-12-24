@@ -17,6 +17,7 @@ rcgen.workspace = true
 bytes.workspace = true
 mdns-sd.workspace = true
 ring.workspace = true
+webpki.workspace = true
 thiserror.workspace = true
 nb-platform.workspace = true
 
