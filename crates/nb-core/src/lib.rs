@@ -10,8 +10,10 @@ pub mod sender;
 pub mod session;
 pub mod target;
 
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
+
+use nb_platform::PowerEvent;
 
 /// How often the sending side pings.
 pub const HEARTBEAT: Duration = Duration::from_millis(500);
@@ -29,4 +31,32 @@ pub struct Link {
     /// Counts how often the peer has connected to this machine. It is there then, so the other
     /// direction need not wait for its next attempt.
     pub peer_dialed: AtomicU32,
+    /// Count how often this computer went to sleep and woke up.
+    pub suspends: AtomicU32,
+    pub resumes: AtomicU32,
+}
+
+impl Link {
+    /// For the platform's power notifications. Only counts, so it never blocks.
+    pub fn power(&self, event: PowerEvent) {
+        let count = match event {
+            PowerEvent::Suspend => &self.suspends,
+            PowerEvent::Resume => &self.resumes,
+        };
+        count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Notices when a counter in [`Link`] has moved.
+pub(crate) struct Seen(u32);
+
+impl Seen {
+    pub(crate) fn new(count: &AtomicU32) -> Self {
+        Self(count.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn changed(&mut self, count: &AtomicU32) -> bool {
+        let now = count.load(Ordering::SeqCst);
+        std::mem::replace(&mut self.0, now) != now
+    }
 }

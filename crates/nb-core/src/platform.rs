@@ -55,6 +55,21 @@ pub fn secret_store() -> Result<Box<dyn SecretStore>> {
     Err(nb_platform::PlatformError::Unsupported)
 }
 
+/// Tell `callback` about sleep and wake-up until the returned guard is dropped.
+#[cfg(windows)]
+pub fn watch_power(
+    callback: Box<dyn Fn(nb_platform::PowerEvent) + Send + Sync>,
+) -> Result<Box<dyn std::any::Any>> {
+    Ok(Box::new(nb_platform_win::WinPowerWatch::start(callback)?))
+}
+
+#[cfg(not(windows))]
+pub fn watch_power(
+    _callback: Box<dyn Fn(nb_platform::PowerEvent) + Send + Sync>,
+) -> Result<Box<dyn std::any::Any>> {
+    Err(nb_platform::PlatformError::Unsupported)
+}
+
 /// Screens of this machine.
 pub struct Screens;
 

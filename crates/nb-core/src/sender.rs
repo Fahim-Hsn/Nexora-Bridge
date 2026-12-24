@@ -13,7 +13,7 @@ use nb_protocol::Msg;
 use crate::layout::NORM_MAX;
 use crate::router::{Action, ReturnReason, Router};
 use crate::session::Session;
-use crate::{Link, HEARTBEAT, PEER_TIMEOUT};
+use crate::{Link, Seen, HEARTBEAT, PEER_TIMEOUT};
 
 /// Size of the capture → router channel.
 pub const CHANNEL_CAPACITY: usize = 1024;
@@ -33,7 +33,9 @@ pub fn run(
     let mut next_ping = start;
     let mut was_alive = false;
     let mut session = Session::new("outgoing", start);
-    let mut dialed = link.peer_dialed.load(Ordering::SeqCst);
+    let mut dialed = Seen::new(&link.peer_dialed);
+    let mut suspends = Seen::new(&link.suspends);
+    let mut resumes = Seen::new(&link.resumes);
 
     let result = loop {
         let now = Instant::now();
@@ -48,9 +50,20 @@ pub fn run(
         }
 
         // The peer reached this machine, so it can be reached too: do not sit out the backoff.
-        let d = link.peer_dialed.load(Ordering::SeqCst);
-        if std::mem::replace(&mut dialed, d) != d && !net.is_connected() {
+        if dialed.changed(&link.peer_dialed) && !net.is_connected() {
             net.redial();
+        }
+        // The pings wake this loop at least every 500 ms, soon enough for both.
+        if suspends.changed(&link.suspends) {
+            router.return_home(ReturnReason::Suspend, &mut |a| {
+                perform(a, net, capture, link)
+            });
+        }
+        if resumes.changed(&link.resumes) {
+            tracing::info!("this computer woke up; connecting again");
+            // The old connection may look alive, because some clocks stop during sleep.
+            heartbeat.forget();
+            net.reconnect();
         }
 
         let alive = heartbeat.is_alive(now);
@@ -181,6 +194,11 @@ impl Heartbeat {
 
     fn is_alive(&self, now: Instant) -> bool {
         self.shared.last_pong.load(Ordering::Relaxed) != 0 && self.silent(now) < PEER_TIMEOUT
+    }
+
+    /// The peer counts as gone until the next pong.
+    fn forget(&self) {
+        self.shared.last_pong.store(0, Ordering::Relaxed);
     }
 
     /// Time since the last pong.
