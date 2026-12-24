@@ -1,6 +1,5 @@
 //! Sender and receiver joined over loopback UDP, with a fake platform.
 
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +11,7 @@ use nb_core::layout::{Edge, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
-use nb_net::{UdpReceiver, UdpSender};
+use nb_net::{Allow, Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{Button, Display, InputCapture, InputInjector, RawEvent, Result, ScreenInfo};
 
 const SCREEN: Display = Display {
@@ -106,8 +105,20 @@ fn wait_for(what: &str, cond: impl Fn() -> bool) {
 fn switch_click_and_lose_the_peer() {
     let fake = Fake::default();
     let (stop_rx, stop_tx) = (AtomicBool::new(false), AtomicBool::new(false));
-    let mut server = UdpReceiver::bind(Ipv4Addr::LOCALHOST.into(), 0, POLL).unwrap();
-    let mut client = UdpSender::connect(server.local_addr().unwrap()).unwrap();
+    let mut server = QuicReceiver::bind(
+        &Identity::ephemeral().unwrap(),
+        Trust::Any,
+        Allow::Loopback,
+        0,
+        POLL,
+    )
+    .unwrap();
+    let mut client = QuicSender::connect(
+        &Identity::ephemeral().unwrap(),
+        Trust::Any,
+        server.local_addr().unwrap(),
+    )
+    .unwrap();
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
 
     std::thread::scope(|s| {
@@ -214,7 +225,16 @@ impl Machine {
 fn both_machines_can_control_each_other() {
     let stop = AtomicBool::new(false);
     let mut nets: Vec<_> = (0..2)
-        .map(|_| UdpReceiver::bind(Ipv4Addr::LOCALHOST.into(), 0, POLL).unwrap())
+        .map(|_| {
+            QuicReceiver::bind(
+                &Identity::ephemeral().unwrap(),
+                Trust::Any,
+                Allow::Loopback,
+                0,
+                POLL,
+            )
+            .unwrap()
+        })
         .collect();
     let addrs: Vec<_> = nets.iter().map(|n| n.local_addr().unwrap()).collect();
     // Keeps the channels open until the threads have stopped; a closed one is an error.
@@ -239,7 +259,8 @@ fn both_machines_can_control_each_other() {
             let (f, stop) = (fake.clone(), &stop);
             s.spawn(move || serve(&mut net, &mut receiver, stop).unwrap());
             s.spawn(move || {
-                let mut client = UdpSender::connect(peer).unwrap();
+                let mut client =
+                    QuicSender::connect(&Identity::ephemeral().unwrap(), Trust::Any, peer).unwrap();
                 let mut router =
                     Router::new(Edge::of(&[SCREEN], side), Config::default().return_hotkeys);
                 sender::run(&mut client, &f, &events, &mut router, &link, stop).unwrap();

@@ -7,7 +7,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use nb_net::{UdpSender, DEFAULT_PORT};
+use nb_net::{Identity, QuicSender, Trust, DEFAULT_PORT};
 use nb_protocol::{Button, Msg};
 
 const USAGE: &str = "\
@@ -38,14 +38,12 @@ fn main() -> Result<()> {
         }
     }
 
-    let mut net = UdpSender::connect((peer, port).into())?;
-    net.send(&Msg::Ping { t: 0 })?;
-    if net.replies(Duration::from_secs(1))?.recv().is_none() {
+    let mut net = QuicSender::connect(&Identity::ephemeral()?, Trust::Any, (peer, port).into())?;
+    if !net.wait_connected(Duration::from_secs(2)) {
         bail!("no answer from {peer}:{port}. Is `nexora-bridge-daemon --listen` running?");
     }
     for n in (1..=3).rev() {
         println!("starting in {n}... (hands off the mouse)");
-        net.send(&Msg::Ping { t: 0 })?; // keeps the connection alive
         sleep(Duration::from_secs(1));
     }
 
@@ -82,7 +80,7 @@ fn main() -> Result<()> {
 
 /// Starts and ends at the same point: each delta is the difference of two rounded
 /// positions, so rounding errors do not add up.
-fn circle(net: &mut UdpSender) -> Result<()> {
+fn circle(net: &mut QuicSender) -> Result<()> {
     let at = |step: u32| {
         let angle = TAU * f64::from(step) / f64::from(STEPS);
         (
@@ -106,7 +104,7 @@ fn circle(net: &mut UdpSender) -> Result<()> {
 }
 
 /// `notches` there and back, in whole notches and then in quarters.
-fn turn_wheel(net: &mut UdpSender, notches: i16) -> Result<()> {
+fn turn_wheel(net: &mut QuicSender, notches: i16) -> Result<()> {
     let mut seq = 0;
     for parts in [1, 4] {
         for direction in [1, -1] {
@@ -122,7 +120,7 @@ fn turn_wheel(net: &mut UdpSender, notches: i16) -> Result<()> {
     Ok(())
 }
 
-fn button(net: &mut UdpSender, down: bool) -> Result<()> {
+fn button(net: &mut QuicSender, down: bool) -> Result<()> {
     let btn = Button::Left;
     net.send(&Msg::Button { btn, down })?;
     Ok(())

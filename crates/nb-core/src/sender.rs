@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use nb_net::{Replies, UdpSender};
+use nb_net::{QuicSender, Replies};
 use nb_platform::{InputCapture, RawEvent};
 use nb_protocol::Msg;
 
@@ -20,7 +20,7 @@ pub const CHANNEL_CAPACITY: usize = 1024;
 /// Route captured events to the peer until `stop` is set. `link` is the one of the
 /// receiver in the same daemon, see `Receiver::link`.
 pub fn run(
-    net: &mut UdpSender,
+    net: &mut QuicSender,
     capture: &dyn InputCapture,
     events: &Receiver<RawEvent>,
     router: &mut Router,
@@ -90,7 +90,7 @@ pub fn run(
     result
 }
 
-fn perform(action: Action, net: &mut UdpSender, capture: &dyn InputCapture, link: &Link) {
+fn perform(action: Action, net: &mut QuicSender, capture: &dyn InputCapture, link: &Link) {
     match action {
         // Errors are left to the heartbeat, which returns control if the peer is gone.
         Action::Send(msg) => drop(net.send(&msg)),
