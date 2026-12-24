@@ -3,6 +3,7 @@
 pub mod config;
 pub mod held;
 pub mod layout;
+pub mod logs;
 pub mod peers;
 pub mod receiver;
 pub mod router;

@@ -50,6 +50,10 @@ const LOOK: Duration = Duration::from_millis(500);
 const KEEP_ALIVE: Duration = Duration::from_millis(500);
 /// Silence after which QUIC drops the connection. Same as the heartbeat timeout.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// An attempt without an answer ends after this. It sends packets at 0, 0.3 and 0.9 s.
+const DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Assumed round trip until the first one is measured. Generous for a LAN.
+const INITIAL_RTT: Duration = Duration::from_millis(100);
 /// TLS alert "no_application_protocol": the peer speaks another protocol version.
 const NO_APPLICATION_PROTOCOL: u8 = 120;
 
@@ -151,6 +155,9 @@ fn transport() -> Arc<TransportConfig> {
     t.keep_alive_interval(Some(KEEP_ALIVE));
     // Two seconds always fit the limits of a QUIC varint.
     t.max_idle_timeout(IDLE_TIMEOUT.try_into().ok());
+    // The first retransmission comes after three times this. The default suits the
+    // internet: one lost packet would delay a reconnect by a second.
+    t.initial_rtt(INITIAL_RTT);
     Arc::new(t)
 }
 
@@ -548,8 +555,8 @@ impl Client {
         }
     }
 
-    /// One connection, until it is lost.
-    async fn session(&self, peer: SocketAddr) -> io::Result<()> {
+    /// Connect, and wait until the peer has let us in.
+    async fn dial(&self, peer: SocketAddr) -> io::Result<(Connection, SendStream, RecvStream)> {
         let connecting = self
             .endpoint
             .connect(peer, CERT_NAME)
@@ -577,6 +584,14 @@ impl Client {
         if accepted != [0] {
             return Err(ErrorKind::InvalidData.into());
         }
+        Ok((conn, send, recv))
+    }
+
+    /// One connection, until it is lost.
+    async fn session(&self, peer: SocketAddr) -> io::Result<()> {
+        let (conn, mut send, mut recv) = tokio::time::timeout(DIAL_TIMEOUT, self.dial(peer))
+            .await
+            .map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
         // Whatever waited from the last connection is stale now.
         while self.out.try_recv().is_ok() {}
         if let Ok(mut remote) = self.remote.lock() {
@@ -997,8 +1012,9 @@ mod tests {
         let addr = rx.local_addr().unwrap();
         drop(rx);
         let tx = QuicSender::connect(&id(), Trust::Any, addr).unwrap();
-        // In the middle of the first attempt, which sends its next packet after 3 s.
-        std::thread::sleep(Duration::from_millis(1500));
+        // The first attempt has sent its last packet and ends at 1.5 s; the next one would
+        // start at 2 s.
+        std::thread::sleep(Duration::from_millis(1100));
         let _rx =
             QuicReceiver::bind(&id(), Trust::Any, Allow::Loopback, addr.port(), WAIT).unwrap();
         tx.redial();
