@@ -33,7 +33,8 @@ pub struct Peer {
     pub os: String,
     /// `None` if the TXT record has no readable version.
     pub proto: Option<u16>,
-    /// Best first: IPv4 before IPv6, loopback last.
+    /// Newest first; within one resolve event IPv4 before IPv6, loopback last. No IPv6
+    /// link-local addresses, see [`is_dialable`].
     pub addrs: Vec<SocketAddr>,
     pub seen: Instant,
 }
@@ -82,10 +83,7 @@ impl Discovery {
                             if peer.id == own_id {
                                 continue;
                             }
-                            if !list.contains_key(&peer.id) {
-                                tracing::info!(id = %peer.id, name = %peer.name, addrs = ?peer.addrs, "peer found on the LAN");
-                            }
-                            list.insert(peer.id.clone(), peer);
+                            remember(&mut list, peer);
                         }
                         ServiceEvent::ServiceRemoved(_, fullname) => {
                             if let Some(id) = id_of(&fullname) {
@@ -141,6 +139,43 @@ fn is_device_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Add what one resolve event said. An event may carry only some of the addresses, so they
+/// are merged with the known ones; the newest come first, so that a changed address wins.
+fn remember(list: &mut HashMap<String, Peer>, mut peer: Peer) {
+    match list.get(&peer.id) {
+        None => {
+            tracing::info!(id = %peer.id, name = %peer.name, addrs = ?peer.addrs, "peer found on the LAN");
+        }
+        Some(known) => {
+            let before = known.addrs.clone();
+            peer.addrs = merge(&known.addrs, peer.addrs);
+            if peer.addrs != before {
+                tracing::info!(id = %peer.id, addrs = ?peer.addrs, "peer address changed");
+            }
+        }
+    }
+    list.insert(peer.id.clone(), peer);
+}
+
+/// Most addresses kept per peer. Old ones fall off the end.
+const MAX_ADDRS: usize = 8;
+
+fn merge(known: &[SocketAddr], mut newest: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    for addr in known {
+        if !newest.contains(addr) {
+            newest.push(*addr);
+        }
+    }
+    newest.truncate(MAX_ADDRS);
+    newest
+}
+
+/// Can a peer be dialed at this address? An IPv6 link-local address needs the scope ID of
+/// the interface, which a resolve event does not carry.
+fn is_dialable(ip: &IpAddr) -> bool {
+    !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+}
+
 /// A peer from its TXT record and addresses. `None` if the record is not one of ours.
 fn peer_from<'a>(
     txt: &dyn Fn(&str) -> Option<&'a str>,
@@ -148,7 +183,10 @@ fn peer_from<'a>(
     port: u16,
 ) -> Option<Peer> {
     let id = txt("id").filter(|id| is_device_id(id))?;
-    let mut addrs: Vec<SocketAddr> = addrs.map(|ip| SocketAddr::new(ip, port)).collect();
+    let mut addrs: Vec<SocketAddr> = addrs
+        .filter(is_dialable)
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
     addrs.sort_by_key(|a| (a.ip().is_loopback(), a.is_ipv6(), *a));
     addrs.dedup();
     if addrs.is_empty() {
@@ -183,6 +221,7 @@ mod tests {
         };
         let addrs = [
             IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
             IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(192, 168, 0, 12)),
             IpAddr::V4(Ipv4Addr::new(192, 168, 0, 12)),
@@ -194,10 +233,55 @@ mod tests {
         let ips: Vec<_> = peer.addrs.iter().map(SocketAddr::ip).collect();
         assert_eq!(
             ips,
-            [addrs[2], addrs[1], addrs[0]],
-            "LAN IPv4, then IPv6, loopback last, no duplicates"
+            [addrs[3], addrs[1], addrs[0]],
+            "LAN IPv4, then IPv6, loopback last, no duplicates, no link-local"
         );
         assert!(peer.addrs.iter().all(|a| a.port() == 47200));
+    }
+
+    #[test]
+    fn partial_events_add_up_and_the_newest_address_comes_first() {
+        let at = |a: [u8; 4]| SocketAddr::from((a, 47200));
+        let event = |addrs: Vec<SocketAddr>| Peer {
+            id: ID.into(),
+            name: "MacBook".into(),
+            os: "macos".into(),
+            proto: Some(1),
+            addrs,
+            seen: Instant::now(),
+        };
+        let mut list = HashMap::new();
+        let v6 = SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2), 47200));
+        remember(&mut list, event(vec![at([192, 168, 0, 12])]));
+        remember(&mut list, event(vec![v6]));
+        assert_eq!(
+            list[ID].addrs,
+            [v6, at([192, 168, 0, 12])],
+            "an IPv6-only event keeps the IPv4"
+        );
+        remember(&mut list, event(vec![at([192, 168, 0, 5])]));
+        assert_eq!(
+            list[ID].addrs,
+            [at([192, 168, 0, 5]), v6, at([192, 168, 0, 12])],
+            "a new IP first"
+        );
+        for i in 0..20 {
+            remember(&mut list, event(vec![at([10, 0, 0, i])]));
+        }
+        assert_eq!(list[ID].addrs.len(), MAX_ADDRS);
+        assert_eq!(list[ID].addrs[0], at([10, 0, 0, 19]));
+    }
+
+    #[test]
+    fn an_event_with_only_link_local_addresses_is_ignored() {
+        let txt = |k: &str| (k == "id").then_some(ID);
+        let link_local = [
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(
+                0xfe80, 0, 0, 0, 0xc73, 0x2f94, 0x9d3f, 0x2cfb,
+            )),
+        ];
+        assert_eq!(peer_from(&txt, link_local.into_iter(), 47200), None);
     }
 
     #[test]
