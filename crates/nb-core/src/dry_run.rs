@@ -47,7 +47,7 @@ pub fn run(stop: &AtomicBool) -> anyhow::Result<()> {
                 let s = std::mem::take(&mut seen);
                 if s.moves > 0 || s.keys > 0 {
                     println!(
-                        "{} moves, sum ({}, {}), cursor {:?}, {} hotkey key events",
+                        "{} moves, sum ({}, {}), cursor {:?}, {} key events",
                         s.moves, s.dx, s.dy, s.pos, s.keys
                     );
                 }

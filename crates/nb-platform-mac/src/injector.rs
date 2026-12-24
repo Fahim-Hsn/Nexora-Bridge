@@ -1,14 +1,19 @@
-//! Mouse injection with `CGEventPost`.
+//! Mouse, wheel and keyboard injection with `CGEventPost`.
 
 use std::time::{Duration, Instant};
 
-use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField};
+use core_graphics::event::{
+    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use nb_platform::{Button, Display, InputInjector, PlatformError, Result, ScreenInfo};
 
 use crate::clicks::ClickCounter;
+use crate::keyboard::{Keyboard, HID_CAPS_LOCK};
+use crate::lock::toggle_caps_lock;
 use crate::screens::{clamp, cursor, MacScreens};
+use crate::scroll::Wheel;
 
 /// After this long without injected events, read the real cursor position again: the
 /// Mac's own trackpad may have moved it, or the displays may have changed.
@@ -23,6 +28,8 @@ pub struct MacInjector {
     /// Held buttons, oldest first.
     held: [Option<Button>; 5],
     clicks: ClickCounter,
+    wheel: Wheel,
+    keyboard: Keyboard,
 }
 
 // SAFETY: `CGEventSource` is a reference-counted CoreFoundation object whose reference
@@ -45,15 +52,19 @@ impl MacInjector {
             last_event: None,
             held: [None; 5],
             clicks: ClickCounter::default(),
+            wheel: Wheel::default(),
+            keyboard: Keyboard::default(),
         })
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        self.last_event
+            .is_none_or(|t| now.duration_since(t) > RESYNC_AFTER)
     }
 
     /// Allocates, but only on the first event after a pause.
     fn resync_if_idle(&mut self, now: Instant) {
-        let idle = self
-            .last_event
-            .is_none_or(|t| now.duration_since(t) > RESYNC_AFTER);
-        if idle {
+        if self.is_idle(now) {
             self.displays = MacScreens.displays();
             self.pos = cursor().unwrap_or(self.pos);
         }
@@ -90,6 +101,7 @@ impl MacInjector {
         let event = CGEvent::new_mouse_event(self.source.clone(), kind, at, cg_button)
             .map_err(|()| PlatformError::Os("CGEventCreateMouseEvent".into()))?;
         event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+        self.keyboard.add_modifiers(&event);
         Ok(event)
     }
 
@@ -108,8 +120,19 @@ impl MacInjector {
 }
 
 impl InputInjector for MacInjector {
-    fn key(&mut self, _hid: u16, _down: bool) -> Result<()> {
-        Err(PlatformError::Unsupported) // v0.2
+    fn key(&mut self, hid: u16, down: bool) -> Result<()> {
+        let was_held = self.keyboard.set(hid, down);
+        if hid == HID_CAPS_LOCK {
+            if down && !was_held && !toggle_caps_lock() {
+                return Err(PlatformError::Os("IOHIDSetModifierLockState".into()));
+            }
+            return Ok(());
+        }
+        let repeat = down && was_held;
+        if let Some(event) = self.keyboard.event(&self.source, hid, down, repeat)? {
+            event.post(CGEventTapLocation::HID);
+        }
+        Ok(())
     }
 
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -137,8 +160,37 @@ impl InputInjector for MacInjector {
         Ok(())
     }
 
-    fn scroll(&mut self, _dx: i32, _dy: i32) -> Result<()> {
-        Err(PlatformError::Unsupported) // v0.2
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let now = Instant::now();
+        self.resync_if_idle(now);
+        self.wheel.refresh_setting(now);
+        let (vertical, horizontal) = self.wheel.pixels(dx, dy);
+        if (vertical, horizontal) == (0, 0) {
+            return Ok(());
+        }
+        let event = CGEvent::new_scroll_event(
+            self.source.clone(),
+            ScrollEventUnit::PIXEL,
+            2,
+            vertical,
+            horizontal,
+            0,
+        )
+        .map_err(|()| PlatformError::Os("CGEventCreateScrollWheelEvent2".into()))?;
+        event.set_location(CGPoint::new(self.pos.0, self.pos.1));
+        self.keyboard.add_modifiers(&event);
+        event.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        // After a pause the tracked position is as outdated as in `resync_if_idle`.
+        let (x, y) = if self.is_idle(Instant::now()) {
+            cursor()?
+        } else {
+            self.pos
+        };
+        Some((x.floor() as i32, y.floor() as i32))
     }
 }
 
@@ -186,6 +238,8 @@ mod tests {
             last_event: None,
             held: [None; 5],
             clicks: ClickCounter::default(),
+            wheel: Wheel::default(),
+            keyboard: Keyboard::default(),
         }
     }
 
@@ -200,6 +254,22 @@ mod tests {
         assert_eq!(i.held, [Some(Button::Left), None, None, None, None]);
         i.set_held(Button::Left, false);
         assert_eq!(i.held, [None; 5]);
+    }
+
+    #[test]
+    fn cursor_pos_is_the_tracked_position() {
+        let mut i = injector();
+        // Far away from any display, so it cannot be the real position by accident.
+        i.pos = (-90_000.0, 20.9);
+        assert_ne!(
+            i.cursor_pos(),
+            Some((-90_000, 20)),
+            "outdated after a pause"
+        );
+        i.last_event = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(i.cursor_pos(), Some((-90_000, 20)));
+        let boxed: Box<dyn InputInjector> = Box::new(i);
+        assert_eq!(InputInjector::cursor_pos(&boxed), Some((-90_000, 20)));
     }
 
     #[test]

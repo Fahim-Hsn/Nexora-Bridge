@@ -2,8 +2,9 @@
 #![cfg(windows)]
 
 mod capture;
-mod outbox;
+mod injector;
 mod screens;
 
 pub use capture::WinCapture;
+pub use injector::WinInjector;
 pub use screens::WinScreens;
