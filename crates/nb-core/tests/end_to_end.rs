@@ -1,6 +1,5 @@
 //! Sender and receiver joined over loopback UDP, with a fake platform.
 
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +11,7 @@ use nb_core::layout::{Edge, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
-use nb_net::{Identity, QuicReceiver, QuicSender, Trust};
+use nb_net::{Allow, Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{Button, Display, InputCapture, InputInjector, RawEvent, Result, ScreenInfo};
 
 const SCREEN: Display = Display {
@@ -109,7 +108,7 @@ fn switch_click_and_lose_the_peer() {
     let mut server = QuicReceiver::bind(
         &Identity::ephemeral().unwrap(),
         Trust::Any,
-        Ipv4Addr::LOCALHOST.into(),
+        Allow::Loopback,
         0,
         POLL,
     )
@@ -230,7 +229,7 @@ fn both_machines_can_control_each_other() {
             QuicReceiver::bind(
                 &Identity::ephemeral().unwrap(),
                 Trust::Any,
-                Ipv4Addr::LOCALHOST.into(),
+                Allow::Loopback,
                 0,
                 POLL,
             )

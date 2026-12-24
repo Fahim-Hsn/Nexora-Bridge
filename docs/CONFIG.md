@@ -46,6 +46,6 @@ key = "…64 hex digits…"                   # its public key: this is what is 
 addr = "192.168.0.100"                    # where it was last seen
 ```
 
-To pair, stop the daemon on both computers, then at the same time run `nexora-bridge-daemon --pair <the other computer's IP>` on each. Both show a 6-digit code; if the codes are the same, answer `y` on both. `--link`, `--peer` and `--listen --allow` then accept only paired computers. `--listen` without `--allow` (this computer only) needs no pairing, so `fake-sender` and `latency-bench` work without it.
+To pair, stop the daemon on both computers, then at the same time run `nexora-bridge-daemon --pair <the other computer's IP>` on each. Both show a 6-digit code; if the codes are the same, answer `y` on both. `--link`, `--peer` and `--listen --allow` then accept only paired computers. `--link` and `--peer` need no IP afterwards: the paired computer is found on the network by its device ID (mDNS), and its last address is kept in `peers.toml` for networks where mDNS does not work. With several paired computers, give the IP of the one you mean. `--listen` without `--allow` (this computer only) needs no pairing, so `fake-sender` and `latency-bench` work without it.
 
 The device's own private key is not in this folder: on macOS it is in the login Keychain (service "NexoraBridge"), on Windows in `%APPDATA%\NexoraBridge\device-key.dpapi`.

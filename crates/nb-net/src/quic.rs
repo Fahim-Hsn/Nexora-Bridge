@@ -223,7 +223,7 @@ async fn write_frame(stream: &mut SendStream, msg: &Msg) -> io::Result<()> {
 }
 
 /// Read the next control message. `Ok(None)`: the stream ended. A frame of length 0 is
-/// skipped; the client sends one to open the stream.
+/// skipped; the client sends one to open the stream, the server one to accept it.
 async fn read_frame(stream: &mut RecvStream) -> io::Result<Option<Msg>> {
     let mut buf = [0; MAX_MSG_LEN];
     loop {
@@ -286,30 +286,50 @@ impl Late {
 
 /// Sends messages to one peer and reads its replies. Connects in the background and
 /// reconnects whenever the connection is lost.
+/// Where to dial the peer, asked before every connection attempt, so a new address (from
+/// mDNS, for example) is picked up at the next reconnect. `None`: not known right now.
+pub type Resolve = Box<dyn FnMut() -> Option<SocketAddr> + Send>;
+
 pub struct QuicSender {
     outbox: Outbox,
     connected: Arc<AtomicBool>,
+    remote: Arc<Mutex<Option<SocketAddr>>>,
     replies: Option<Receiver<Msg>>,
     // Last, so the thread stops before the channels go.
     _net: NetThread,
 }
 
 impl QuicSender {
-    /// Returns at once; until the peer answers, [`send`](Self::send) fails with
-    /// `NotConnected`.
-    /// Accepts the peer only if `trust` does; presents `identity` to it.
+    /// Dial one fixed address. Returns at once; until the peer answers,
+    /// [`send`](Self::send) fails with `NotConnected`. Accepts the peer only if `trust`
+    /// does, and presents `identity` to it.
     pub fn connect(identity: &Identity, trust: Trust, peer: SocketAddr) -> io::Result<Self> {
         let any: SocketAddr = if peer.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
+        Self::start(identity, trust, any, Box::new(move || Some(peer)))
+    }
+
+    /// Dial wherever `resolve` says, over IPv4; addresses of the other family are skipped.
+    pub fn connect_with(identity: &Identity, trust: Trust, resolve: Resolve) -> io::Result<Self> {
+        Self::start(identity, trust, (Ipv4Addr::UNSPECIFIED, 0).into(), resolve)
+    }
+
+    fn start(
+        identity: &Identity,
+        trust: Trust,
+        any: SocketAddr,
+        resolve: Resolve,
+    ) -> io::Result<Self> {
         let config = client_config(identity, trust, alpn())?;
         let (queue, out) = bounded(QUEUE);
         let (reply_tx, replies) = bounded(QUEUE);
         let wake = Arc::new(Notify::new());
         let connected = Arc::new(AtomicBool::new(false));
-        let (w, c) = (wake.clone(), connected.clone());
+        let remote = Arc::new(Mutex::new(None));
+        let (w, c, r) = (wake.clone(), connected.clone(), remote.clone());
         let (endpoint_tx, endpoint_rx) = bounded(1);
         let net = NetThread::spawn("net-send", move |shutdown| {
             Box::pin(async move {
@@ -326,11 +346,13 @@ impl QuicSender {
                 };
                 let client = Client {
                     endpoint: endpoint.clone(),
-                    peer,
+                    ipv4: any.is_ipv4(),
+                    resolve,
                     out,
                     wake: w,
                     replies: reply_tx,
                     connected: c,
+                    remote: r,
                 };
                 tokio::select! {
                     () = client.run() => {}
@@ -348,6 +370,7 @@ impl QuicSender {
         Ok(Self {
             outbox: Outbox { queue, wake },
             connected,
+            remote,
             replies: Some(replies),
             _net: net,
         })
@@ -363,6 +386,16 @@ impl QuicSender {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    /// The address of the current connection.
+    pub fn remote(&self) -> Option<SocketAddr> {
+        *self.remote.lock().ok()?
+    }
+
+    /// A handle that reads [`remote`](Self::remote) from another thread.
+    pub fn remote_handle(&self) -> Arc<Mutex<Option<SocketAddr>>> {
+        self.remote.clone()
     }
 
     /// Wait until connected, for tools that send right away.
@@ -399,36 +432,50 @@ impl Replies {
 
 struct Client {
     endpoint: Endpoint,
-    peer: SocketAddr,
+    ipv4: bool,
+    resolve: Resolve,
     out: Receiver<Msg>,
     wake: Arc<Notify>,
     replies: Sender<Msg>,
     connected: Arc<AtomicBool>,
+    remote: Arc<Mutex<Option<SocketAddr>>>,
 }
 
 impl Client {
-    async fn run(self) {
+    async fn run(mut self) {
         let mut reported = false;
         loop {
-            match self.session().await {
-                Ok(()) => reported = false,
-                Err(e) => {
+            let peer = (self.resolve)().filter(|a| a.is_ipv4() == self.ipv4);
+            match peer {
+                None => {
                     if !reported {
-                        tracing::debug!(peer = %self.peer, error = %e, "no QUIC connection");
+                        tracing::debug!("no address for the peer yet");
                     }
                     reported = true;
                 }
+                Some(peer) => match self.session(peer).await {
+                    Ok(()) => reported = false,
+                    Err(e) => {
+                        if !reported {
+                            tracing::debug!(%peer, error = %e, "no QUIC connection");
+                        }
+                        reported = true;
+                    }
+                },
             }
             self.connected.store(false, Ordering::SeqCst);
+            if let Ok(mut remote) = self.remote.lock() {
+                *remote = None;
+            }
             tokio::time::sleep(RETRY).await;
         }
     }
 
     /// One connection, until it is lost.
-    async fn session(&self) -> io::Result<()> {
+    async fn session(&self, peer: SocketAddr) -> io::Result<()> {
         let connecting = self
             .endpoint
-            .connect(self.peer, CERT_NAME)
+            .connect(peer, CERT_NAME)
             .map_err(io::Error::other)?;
         let conn = match connecting.await {
             Ok(conn) => conn,
@@ -444,11 +491,23 @@ impl Client {
         let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
         // The peer only sees the stream once something is written on it.
         send.write_all(&[0]).await.map_err(io::Error::other)?;
+        // In TLS 1.3 the client's handshake ends before the server has checked the
+        // client's certificate, so only the receiver's empty frame says it let us in.
+        let mut accepted = [1];
+        recv.read_exact(&mut accepted)
+            .await
+            .map_err(io::Error::other)?;
+        if accepted != [0] {
+            return Err(ErrorKind::InvalidData.into());
+        }
         // Whatever waited from the last connection is stale now.
         while self.out.try_recv().is_ok() {}
+        if let Ok(mut remote) = self.remote.lock() {
+            *remote = Some(peer);
+        }
         self.connected.store(true, Ordering::SeqCst);
         if let Some(key) = peer_key(&conn) {
-            tracing::debug!(peer = %self.peer, device = %key.device_id(), "QUIC connected");
+            tracing::debug!(%peer, device = %key.device_id(), "QUIC connected");
         }
 
         let writer = async {
@@ -490,6 +549,17 @@ impl Client {
 // ---------------------------------------------------------------------------------------
 // Controlled side
 
+/// Who may connect to a [`QuicReceiver`], besides passing the [`Trust`] check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allow {
+    /// Only this computer: the socket is bound to loopback.
+    Loopback,
+    /// Only this address.
+    Ip(IpAddr),
+    /// Any address: the paired key decides, so a peer with a new address still gets in.
+    AnyAddress,
+}
+
 /// What [`QuicReceiver::recv`] returned.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
@@ -507,7 +577,7 @@ pub enum Incoming {
     WrongVersion,
 }
 
-/// Accepts one connection at a time, from one allowed IP address. A new connection
+/// Accepts one connection at a time, from the addresses [`Allow`] names. A new connection
 /// replaces the old one, because the sender must have restarted.
 pub struct QuicReceiver {
     incoming: Receiver<Incoming>,
@@ -518,18 +588,23 @@ pub struct QuicReceiver {
 }
 
 impl QuicReceiver {
-    /// With a loopback `allowed` address only this computer can reach the socket.
     pub fn bind(
         identity: &Identity,
         trust: Trust,
-        allowed: IpAddr,
+        allow: Allow,
         port: u16,
         timeout: Duration,
     ) -> io::Result<Self> {
-        let local: IpAddr = match allowed {
-            ip if ip.is_loopback() => ip,
-            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        let local: IpAddr = match allow {
+            Allow::Loopback => Ipv4Addr::LOCALHOST.into(),
+            Allow::Ip(ip) if ip.is_loopback() => ip,
+            Allow::Ip(IpAddr::V6(_)) => Ipv6Addr::UNSPECIFIED.into(),
+            Allow::Ip(IpAddr::V4(_)) | Allow::AnyAddress => Ipv4Addr::UNSPECIFIED.into(),
+        };
+        // Loopback is only reachable from this computer anyway.
+        let allowed = match allow {
+            Allow::Ip(ip) => Some(ip),
+            Allow::Loopback | Allow::AnyAddress => None,
         };
         let config = server_config(identity, trust, alpn())?;
         let (incoming_tx, incoming) = bounded(QUEUE);
@@ -598,7 +673,8 @@ impl QuicReceiver {
 type Current = Arc<Mutex<Option<(u64, Connection, Arc<tokio::sync::Mutex<SendStream>>)>>>;
 
 struct Server {
-    allowed: IpAddr,
+    /// `None`: any address.
+    allowed: Option<IpAddr>,
     incoming: Sender<Incoming>,
     current: Current,
     sessions: AtomicU64,
@@ -618,7 +694,7 @@ impl Server {
             let mut connections = tokio::task::JoinSet::new();
             while let Some(attempt) = endpoint.accept().await {
                 let ip = attempt.remote_address().ip();
-                if ip != self.allowed {
+                if self.allowed.is_some_and(|allowed| ip != allowed) {
                     let _ = self.incoming.try_send(Incoming::Rejected(ip));
                     attempt.ignore();
                     continue;
@@ -670,9 +746,13 @@ async fn serve_connection(
             return;
         }
     };
-    let Ok((send, mut recv)) = conn.accept_bi().await else {
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
         return;
     };
+    // Tells the sender that its certificate was accepted.
+    if send.write_all(&[0]).await.is_err() {
+        return;
+    }
     let send = Arc::new(tokio::sync::Mutex::new(send));
     let old = current
         .lock()
@@ -730,8 +810,14 @@ mod tests {
     }
 
     fn pair() -> (QuicSender, QuicReceiver) {
-        let rx =
-            QuicReceiver::bind(&id(), Trust::Any, LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let rx = QuicReceiver::bind(
+            &id(),
+            Trust::Any,
+            Allow::Ip(LOCAL),
+            0,
+            Duration::from_millis(300),
+        )
+        .unwrap();
         let tx = QuicSender::connect(&id(), Trust::Any, rx.local_addr().unwrap()).unwrap();
         assert!(tx.wait_connected(WAIT), "no connection");
         (tx, rx)
@@ -800,8 +886,14 @@ mod tests {
 
     #[test]
     fn the_sender_reconnects_when_the_receiver_comes_back() {
-        let rx =
-            QuicReceiver::bind(&id(), Trust::Any, LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let rx = QuicReceiver::bind(
+            &id(),
+            Trust::Any,
+            Allow::Ip(LOCAL),
+            0,
+            Duration::from_millis(300),
+        )
+        .unwrap();
         let addr = rx.local_addr().unwrap();
         let tx = QuicSender::connect(&id(), Trust::Any, addr).unwrap();
         assert!(tx.wait_connected(WAIT));
@@ -814,7 +906,7 @@ mod tests {
         let _rx = QuicReceiver::bind(
             &id(),
             Trust::Any,
-            LOCAL,
+            Allow::Ip(LOCAL),
             addr.port(),
             Duration::from_millis(300),
         )
@@ -832,8 +924,14 @@ mod tests {
     #[test]
     fn other_addresses_are_rejected() {
         let allowed = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let mut rx =
-            QuicReceiver::bind(&id(), Trust::Any, allowed, 0, Duration::from_millis(300)).unwrap();
+        let mut rx = QuicReceiver::bind(
+            &id(),
+            Trust::Any,
+            Allow::Ip(allowed),
+            0,
+            Duration::from_millis(300),
+        )
+        .unwrap();
         let port = rx.local_addr().unwrap().port();
         let tx = QuicSender::connect(&id(), Trust::Any, (LOCAL, port).into()).unwrap();
         assert_eq!(next(&mut rx), Incoming::Rejected(LOCAL));
@@ -843,7 +941,8 @@ mod tests {
     #[test]
     fn paired_devices_connect() {
         let (mac, pc) = (id(), id());
-        let rx = QuicReceiver::bind(&pc, Trust::paired([key(&mac)]), LOCAL, 0, WAIT).unwrap();
+        let rx =
+            QuicReceiver::bind(&pc, Trust::paired([key(&mac)]), Allow::Ip(LOCAL), 0, WAIT).unwrap();
         let tx = QuicSender::connect(&mac, Trust::paired([key(&pc)]), rx.local_addr().unwrap());
         assert!(tx.unwrap().wait_connected(WAIT));
     }
@@ -852,17 +951,56 @@ mod tests {
     fn an_unpaired_device_is_refused_on_both_ends() {
         let (mac, pc, stranger) = (id(), id(), id());
         // The receiver does not know the sender.
-        let rx = QuicReceiver::bind(&pc, Trust::paired([key(&mac)]), LOCAL, 0, WAIT).unwrap();
+        let rx =
+            QuicReceiver::bind(&pc, Trust::paired([key(&mac)]), Allow::Ip(LOCAL), 0, WAIT).unwrap();
         let tx = QuicSender::connect(&stranger, Trust::Any, rx.local_addr().unwrap()).unwrap();
         assert!(!tx.wait_connected(Duration::from_secs(1)));
         // The sender does not know the receiver.
-        let rx = QuicReceiver::bind(&stranger, Trust::Any, LOCAL, 0, WAIT).unwrap();
+        let rx = QuicReceiver::bind(&stranger, Trust::Any, Allow::Ip(LOCAL), 0, WAIT).unwrap();
         let tx = QuicSender::connect(&mac, Trust::paired([key(&pc)]), rx.local_addr().unwrap());
         assert!(!tx.unwrap().wait_connected(Duration::from_secs(1)));
     }
 
     fn key(identity: &Identity) -> PeerKey {
         PeerKey(identity.public_key().try_into().unwrap())
+    }
+
+    #[test]
+    fn a_resolver_is_asked_again_after_the_connection_is_lost() {
+        let rx = QuicReceiver::bind(&id(), Trust::Any, Allow::Loopback, 0, WAIT).unwrap();
+        // Unknown at first, then known, as with mDNS; later the peer moves.
+        let known = Arc::new(Mutex::new(None));
+        let k = known.clone();
+        let resolve = Box::new(move || *k.lock().unwrap());
+        let mut tx = QuicSender::connect_with(&id(), Trust::Any, resolve).unwrap();
+        assert!(!tx.wait_connected(Duration::from_millis(700)));
+        *known.lock().unwrap() = Some(rx.local_addr().unwrap());
+        assert!(tx.wait_connected(WAIT));
+        assert_eq!(tx.remote(), rx.local_addr().ok());
+
+        drop(rx);
+        let moved = QuicReceiver::bind(&id(), Trust::Any, Allow::Loopback, 0, WAIT).unwrap();
+        *known.lock().unwrap() = Some(moved.local_addr().unwrap());
+        let end = Instant::now() + WAIT;
+        while tx.remote() != moved.local_addr().ok() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            tx.remote(),
+            moved.local_addr().ok(),
+            "did not follow the move"
+        );
+        tx.send(&Msg::ReleaseAll).unwrap();
+    }
+
+    #[test]
+    fn any_address_lets_a_paired_peer_in() {
+        let (mac, pc) = (id(), id());
+        let rx = QuicReceiver::bind(&pc, Trust::paired([key(&mac)]), Allow::AnyAddress, 0, WAIT)
+            .unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let tx = QuicSender::connect(&mac, Trust::paired([key(&pc)]), (LOCAL, port).into());
+        assert!(tx.unwrap().wait_connected(WAIT));
     }
 
     #[test]
