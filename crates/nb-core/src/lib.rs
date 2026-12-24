@@ -7,6 +7,7 @@ pub mod peers;
 pub mod receiver;
 pub mod router;
 pub mod sender;
+pub mod target;
 
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;

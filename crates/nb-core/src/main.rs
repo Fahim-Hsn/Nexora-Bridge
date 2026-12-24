@@ -6,7 +6,8 @@ mod platform;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context;
 use args::Mode;
@@ -16,8 +17,9 @@ use nb_core::layout::{Edge, PEER_SIDE};
 use nb_core::peers::{Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
+use nb_core::target::Target;
 use nb_core::{sender, Link};
-use nb_net::{Identity, QuicReceiver, QuicSender, Trust};
+use nb_net::{Allow, Announcement, Discovery, Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{InputInjector, ScreenInfo};
 
 fn main() -> anyhow::Result<()> {
@@ -54,10 +56,33 @@ fn main() -> anyhow::Result<()> {
         Mode::Pair(ip) => pair(ip, &config)?,
         Mode::Link(ip) => link(ip, config, &stop)?,
         Mode::Listen { allow, dry_run } => {
-            let (mut net, mut receiver) = listen(allow, &config, dry_run)?;
+            let identity = identity()?;
+            let (trust, allow, _discovery) = if allow.is_loopback() {
+                (Trust::Any, Allow::Loopback, None)
+            } else {
+                let target = Target::choose(Some(allow), &Peers::load()?)?;
+                let discovery = announce(&identity, config.port);
+                (target.trust, Allow::Ip(allow), discovery)
+            };
+            let (mut net, mut receiver) = listen(&identity, trust, allow, &config, dry_run)?;
             serve(&mut net, &mut receiver, &stop)?;
         }
-        Mode::Peer(ip) => control(ip, config, &Link::default(), &stop)?,
+        Mode::Peer(ip) => {
+            let target = Target::choose(ip, &Peers::load()?)?;
+            let identity = identity()?;
+            let discovery = target
+                .peer
+                .as_ref()
+                .and_then(|_| announce(&identity, config.port));
+            control(
+                &identity,
+                &target,
+                discovery,
+                config,
+                &Link::default(),
+                &stop,
+            )?
+        }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     tracing::info!("stopped");
@@ -68,8 +93,20 @@ type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
 
 /// Both directions. The receiver has its own thread, so that injecting never waits for
 /// capturing.
-fn link(ip: IpAddr, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
-    let (mut net, mut receiver) = listen(ip, &config, false)?;
+fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
+    let target = Target::choose(ip, &Peers::load()?)?;
+    let identity = identity()?;
+    let discovery = target
+        .peer
+        .as_ref()
+        .and_then(|_| announce(&identity, config.port));
+    let (mut net, mut receiver) = listen(
+        &identity,
+        target.trust.clone(),
+        target.allow(),
+        &config,
+        false,
+    )?;
     let link = receiver.link();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
@@ -78,7 +115,7 @@ fn link(ip: IpAddr, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
             stop.store(true, Ordering::Relaxed);
             result
         });
-        let result = control(ip, config, &link, stop);
+        let result = control(&identity, &target, discovery, config, &link, stop);
         stop.store(true, Ordering::Relaxed);
         served.join().expect("receiver thread panicked")?;
         result
@@ -86,12 +123,13 @@ fn link(ip: IpAddr, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
 }
 
 fn listen(
-    allow: IpAddr,
+    identity: &Identity,
+    trust: Trust,
+    allow: Allow,
     config: &Config,
     dry_run: bool,
 ) -> anyhow::Result<(QuicReceiver, LocalReceiver)> {
     let port = config.port;
-    let trust = trust_for(allow)?;
     let held = Held::default();
     let injector: Box<dyn InputInjector> = if dry_run {
         Box::new(platform::NullInjector)
@@ -100,12 +138,11 @@ fn listen(
         release_on_panic(held.clone());
         injector
     };
-    let identity = identity()?;
-    let net = QuicReceiver::bind(&identity, trust, allow, port, POLL)
+    let net = QuicReceiver::bind(identity, trust, allow, port, POLL)
         .with_context(|| format!("could not listen on UDP port {port}"))?;
-    tracing::info!(%allow, port, dry_run, "listening");
-    if allow.is_loopback() {
-        tracing::info!("only this computer can connect; use --allow <ip> for another one");
+    tracing::info!(?allow, port, dry_run, "listening");
+    if allow == Allow::Loopback {
+        tracing::info!("only this computer can connect");
     }
     Ok((
         net,
@@ -119,33 +156,97 @@ fn listen(
     ))
 }
 
-fn control(ip: IpAddr, config: Config, link: &Link, stop: &AtomicBool) -> anyhow::Result<()> {
-    let peer = SocketAddr::from((ip, config.port));
+fn control(
+    identity: &Identity,
+    target: &Target,
+    discovery: Option<Arc<Discovery>>,
+    config: Config,
+    link: &Link,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
-    let mut net = QuicSender::connect(&identity()?, trust_for(ip)?, peer)?;
+    let resolve = target.resolver(discovery, config.port);
+    let mut net = QuicSender::connect_with(identity, target.trust.clone(), resolve)?;
     let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
     let mut router = Router::new(edge, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
-    tracing::info!(%peer, "controlling: push the cursor against the edge to switch");
-    let result = sender::run(&mut net, &*capture, &rx, &mut router, link, stop);
+    tracing::info!(
+        device = ?target.device_id(),
+        ip = ?target.ip,
+        "controlling: push the cursor against the edge to switch"
+    );
+    let remote = net.remote_handle();
+    let result = std::thread::scope(|s| {
+        if let Some(peer) = &target.peer {
+            s.spawn(|| remember(peer.clone(), &remote, stop));
+        }
+        let result = sender::run(&mut net, &*capture, &rx, &mut router, link, stop);
+        // Ends `remember` too.
+        stop.store(true, Ordering::Relaxed);
+        result
+    });
     capture.set_grab(false);
     capture.stop();
     Ok(result?)
 }
 
-/// Only paired computers, except on loopback, which only this computer can reach.
-fn trust_for(peer: IpAddr) -> anyhow::Result<Trust> {
-    if peer.is_loopback() {
-        return Ok(Trust::Any);
+/// Write the paired computer's new address to peers.toml, so that it is tried first when
+/// mDNS finds nothing. On a thread of its own: disk I/O stays off the input path.
+fn remember(mut peer: Peer, remote: &Mutex<Option<SocketAddr>>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(500));
+        let ip = remote.lock().ok().and_then(|r| r.map(|a| a.ip()));
+        let Some(ip) = ip.filter(|ip| peer.addr != Some(*ip)) else {
+            continue;
+        };
+        peer.addr = Some(ip);
+        let saved = Peers::load().and_then(|mut peers| {
+            // Only an entry that is still there: the user may have removed it.
+            if let Some(p) = peers.0.iter_mut().find(|p| p.key == peer.key) {
+                p.addr = Some(ip);
+                peers.save()?;
+            }
+            Ok(())
+        });
+        match saved {
+            Ok(()) => tracing::info!(%ip, "the paired computer's address is remembered"),
+            Err(e) => tracing::warn!("could not remember the paired computer's address: {e:#}"),
+        }
     }
-    let peers = Peers::load()?;
-    anyhow::ensure!(
-        !peers.is_empty(),
-        "not paired with any computer yet: run `nexora-bridge-daemon --pair {peer}` here and \
-         `--pair <this computer's IP>` on the other computer, at the same time"
-    );
-    Ok(peers.trust())
+}
+
+/// Announce this daemon with mDNS and find the paired one. Without it the address from
+/// the command line or peers.toml is still tried, so a failure is only a warning.
+fn announce(identity: &Identity, port: u16) -> Option<Arc<Discovery>> {
+    let me = Announcement {
+        id: identity.device_id().to_string(),
+        name: hostname(),
+        os: std::env::consts::OS.into(),
+        port,
+    };
+    match Discovery::start(&me) {
+        Ok(discovery) => Some(Arc::new(discovery)),
+        Err(e) => {
+            tracing::warn!(
+                "mDNS does not work, so a new address of the paired computer is not found: {e}"
+            );
+            None
+        }
+    }
+}
+
+/// A readable name for other computers. Only shown, never trusted.
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| {
+            let out = std::process::Command::new("hostname").output().ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        })
+        .map(|name| name.trim_end_matches(".local").to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// How long both users have to start pairing and compare the code.
