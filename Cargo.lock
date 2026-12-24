@@ -412,11 +412,14 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "crossbeam-channel",
+ "nb-platform",
  "nb-protocol",
  "proptest",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
+ "thiserror",
  "tokio",
  "tracing",
 ]
