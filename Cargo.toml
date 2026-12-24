@@ -33,6 +33,11 @@ windows-sys = "0.61"
 ctrlc = { version = "3", features = ["termination"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+bytes = "1"
 
 nb-protocol = { path = "crates/nb-protocol" }
 nb-platform = { path = "crates/nb-platform" }

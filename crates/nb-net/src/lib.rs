@@ -1,11 +1,9 @@
-//! Networking. v0.1: plain UDP sender/receiver for `Msg`.
-//! v0.3: QUIC (quinn), PIN pairing, mDNS discovery. See docs/ARCHITECTURE.md.
+//! Networking: QUIC (quinn) between two peers. Later in v0.3: device identity, PIN
+//! pairing and mDNS discovery. See docs/ARCHITECTURE.md.
 
-mod frame;
-mod udp;
+mod quic;
 
-pub use frame::{Filter, Frame, FrameError, Verdict, MAX_FRAME_LEN};
-pub use udp::{Incoming, Replies, UdpReceiver, UdpSender};
+pub use quic::{decode, Incoming, QuicReceiver, QuicSender, Replies};
 
-/// Default port (UDP).
+/// Default port (UDP, used by QUIC).
 pub const DEFAULT_PORT: u16 = 47200;
