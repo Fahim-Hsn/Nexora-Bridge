@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nb_net::{Incoming, UdpReceiver};
+use nb_net::{Incoming, QuicReceiver};
 use nb_platform::{InputInjector, ScreenInfo};
 use nb_protocol::Msg;
 
@@ -223,7 +223,7 @@ fn leave_by(edge: Edge, y: i32, seq: u32) -> Msg {
 /// Receive and inject until `stop` is set. Injecting on the receiving thread avoids a
 /// thread switch per event.
 pub fn serve<I: InputInjector, S: ScreenInfo>(
-    net: &mut UdpReceiver,
+    net: &mut QuicReceiver,
     receiver: &mut Receiver<I, S>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
@@ -252,13 +252,13 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
             Ok(Incoming::Nothing) => {}
             Ok(Incoming::Rejected(ip)) => {
                 if last_rejected.replace(ip) != Some(ip) {
-                    tracing::warn!(%ip, "ignoring packets from an address that is not allowed");
+                    tracing::warn!(%ip, "refused a connection from an address that is not allowed");
                 }
             }
-            Ok(Incoming::WrongVersion(theirs)) => {
+            Ok(Incoming::WrongVersion) => {
                 if !version_logged {
                     let ours = nb_protocol::PROTO_VERSION;
-                    tracing::error!(theirs, ours, "protocol version mismatch: update both sides");
+                    tracing::error!(ours, "protocol version mismatch: update both sides");
                 }
                 version_logged = true;
             }

@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.2
-Current branch: feat/v0.2-keyboard
+Current milestone: v0.3
+Current branch: feat/v0.3-quic
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -27,12 +27,21 @@ Current branch: feat/v0.2-keyboard
 - [x] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll — `injector.rs`; exact cursor movement tested live, keys and clicks not yet with the real Mac
 - [x] 🧑 One hour of real use both ways, zero stuck keys — Fahim, 2026-12-24: no stuck keys. Mac log 14:47–16:25 UTC: 19 switches Mac → Windows (16 back over the edge, 3 by hotkey), 22 visits Windows → Mac, no errors; it ends with `peer lost` when the test was over
 
+## v0.3 tasks
+- [x] [any] QUIC (`quinn`): control stream + datagrams; replaces UDP — `nb-net/src/quic.rs`, see DECISIONS 2026-12-25; one connection per direction, reconnects every 0.5 s, version in the ALPN. Loopback against a dry-run daemon (release, macOS): p50 0.43 ms, p99 1.2–1.4 ms, nothing lost (UDP had p50 0.20, p99 0.6–0.8); RSS 9 MB. Windows, MSYS2 toolchain: builds and passes; loopback p50 0.17–0.21 ms, p99 0.30–0.34 ms, nothing lost, 11 MB. Between the real machines since 2026-12-25 (see the gate)
+- [x] [any] Ed25519 device identity — `nb-net/src/identity.rs`: key made on first start, PKCS#8 in the `SecretStore` as "device-key", device ID = first 16 bytes of SHA-256 of the public key; the QUIC receiver presents a certificate made with it. Checked on both machines: two daemon starts show the same device ID (Mac: Keychain; Windows: `device-key.dpapi`, tested with a scratch APPDATA)
+- [x] [mac] Device key in the Keychain — `MacSecretStore` (`nb-platform-mac/src/secrets.rs`), generic password, service "NexoraBridge"; real Keychain round trip passes (`cargo test -p nb-platform-mac --lib -- --ignored keychain`). macOS asks for access once per new build (DECISIONS)
+- [x] [win] Device key protected with DPAPI — `WinSecretStore` (`nb-platform-win/src/secrets.rs`) behind the new `SecretStore` trait: one file per secret in `%APPDATA%\NexoraBridge`, `CryptProtectData` for the current user plus app-specific entropy; round trip, tampering and wrong entropy tested on Windows. Holds the real device key since 2026-12-25
+- [x] [any] PIN pairing (6-digit code from the TLS exporter), custom rustls verifier pinning the peer key, `peers.toml` — `nb-net/src/pairing.rs`, `trust.rs`, `nb-core/src/peers.rs`; `--pair <ip>` on both computers, mutual TLS with paired keys only (DECISIONS 2026-12-25). Tested on loopback: same code on both sides, both keys saved, a no on either side pairs nobody, unpaired devices refused on both ends. Real machines 2026-12-25: paired on the second try (code 749 894 on both, confirmed on both sides); the first try ran out of time, see Notes
+- [x] [any] mDNS (`mdns-sd`) `_nexora-bridge._udp.local`, find peers by device ID, fall back to the last known IP — `nb-net/src/discovery.rs` announces and browses (TXT: id, name, os, proto; instance name = device ID); two daemons on one Windows PC find each other in under 2 s and notice a goodbye. The daemon announces itself with `--link`, `--peer` and `--listen --allow`; the sender asks before every connection attempt for the address (mDNS → the IP on the command line → the last known IP in `peers.toml`), and a new address is written to `peers.toml` on a thread of its own. `--link` and `--peer` work without an IP when one computer is paired. Tested on loopback (a resolver that changes its answer is followed). Real machines 2026-12-25: `--link` without an IP on both, the Windows daemon found `Fahims-MacBook` at 192.168.0.12 within 1 s
+- [x] 🧑 Pair once, restart the router / change the IP → reconnects by itself — Fahim, 2026-12-25: everything works, and after a router restart both daemons connected again by themselves (Windows log: lost 20:06:01 UTC, connected again 20:09:55 and 20:09:57 while the router came back, 20 edge returns, no errors). Changed IP, 2026-12-25, both daemons on 9e0f13e: Fahim gave the Mac 192.168.0.50 by hand; the Windows log shows the connection lost at 20:22:28 UTC, mDNS reporting the new address at 20:22:32, `peers.toml` updated, and both directions connected again at 20:22:33
+
 ## Waiting for Fahim
 Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-v0.2 is complete; the PR to `main` waits for Fahim. After the merge: v0.3 (QUIC) on `feat/v0.3-quic`, starting with the `[any]` tasks.
+v0.3 is complete: gate passed, pairing time limit and partial mDNS answers fixed. The PR to `main` waits for Fahim. After the merge: v0.4 (reliability) on `feat/v0.4-reliability`.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
@@ -46,3 +55,5 @@ v0.2 is complete; the PR to `main` waits for Fahim. After the merge: v0.3 (QUIC)
 - 2026-12-22, `--link` between the real machines: Fahim controls Windows from the Mac, but neither log had a return from Windows. Cause: Barrier was still running on the PC, and its hook swallows every movement to the left edge, injected ones included, so the cursor never touched it. Reproduced and fixed with the real daemon on loopback while Barrier ran: the old build never returned, the new one did at 1, 7 and 40 px per step. The live cursor test in `injector.rs` fails while Barrier runs.
 - 2026-12-21, 18:51:36 UTC: both directions were silent for 2 s and recovered by themselves. Neither machine slept, and the Windows event log is empty for that time. Cause unknown; watch for it during the hour of real use.
 - 2026-12-24, Windows log of a short test (Mac on Wi-Fi, now 192.168.0.12): 26 visits Windows → Mac, all ended over the edge, no errors; Fahim reports no bounce. Mac → Windows: two visits; the first was ended by the Windows mouse pushing against the edge (`handing control back`), and the Windows mouse switched to the Mac right after, as intended. Not seen in the Windows log: a Mac → Windows visit ended over the edge or by `Ctrl+Option+Esc` (that shows in the Mac log). Barrier was still running.
+- 2026-12-25, first pairing try between the real machines: ran out of time. The 120 s limit covers finding the peer and the people comparing the codes, and the answers were relayed through two chat sessions. Windows also printed the [y/N] prompt only after its error, so its output is not flushed when it is not a terminal.
+- 2026-12-25, after the router restart the Windows log shows the Mac on mDNS only as `[fe80::1]:47200` and `[fe80::c73:2f94:9d3f:2cfb]:47200`, with no IPv4 address. The connection still came back through the last known IP in `peers.toml`. Link-local addresses without a scope ID cannot be dialed, so a changed IPv4 address together with such an answer would not be found.

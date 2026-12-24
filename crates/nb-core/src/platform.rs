@@ -1,6 +1,6 @@
 //! Picks the platform crate for this OS.
 
-use nb_platform::{Display, InputCapture, InputInjector, Result, ScreenInfo};
+use nb_platform::{Display, InputCapture, InputInjector, Result, ScreenInfo, SecretStore};
 
 pub const INJECT_HELP: &str = "cannot control this computer. On macOS, allow the app that \
     runs the daemon (Terminal, VS Code...) in System Settings > Privacy & Security > \
@@ -36,6 +36,22 @@ pub fn capture() -> Result<Box<dyn InputCapture>> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn capture() -> Result<Box<dyn InputCapture>> {
+    Err(nb_platform::PlatformError::Unsupported)
+}
+
+/// Where the device key is kept: the Keychain on macOS, DPAPI files on Windows.
+#[cfg(target_os = "macos")]
+pub fn secret_store() -> Result<Box<dyn SecretStore>> {
+    Ok(Box::new(nb_platform_mac::MacSecretStore::new()))
+}
+
+#[cfg(windows)]
+pub fn secret_store() -> Result<Box<dyn SecretStore>> {
+    Ok(Box::new(nb_platform_win::WinSecretStore::in_app_data()?))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn secret_store() -> Result<Box<dyn SecretStore>> {
     Err(nb_platform::PlatformError::Unsupported)
 }
 

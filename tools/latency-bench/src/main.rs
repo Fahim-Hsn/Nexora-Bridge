@@ -1,6 +1,6 @@
 //! Measures the round trip send -> inject -> reply against a listening daemon.
 //!
-//! The daemon handles packets in order on one thread, so the reply to a ping that
+//! The daemon handles messages in order on one thread, so the reply to a ping that
 //! follows a motion is sent only after that motion has been injected. The result is an
 //! upper bound for the one-way latency. The cursor jitters by one point while it runs.
 
@@ -9,7 +9,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use nb_net::{UdpSender, DEFAULT_PORT};
+use nb_net::{Identity, QuicSender, Trust, DEFAULT_PORT};
 use nb_protocol::Msg;
 
 const USAGE: &str = "Usage: latency-bench [--peer <ip>] [--port <n>] [--count <n>]";
@@ -31,7 +31,10 @@ fn main() -> Result<()> {
         }
     }
 
-    let mut net = UdpSender::connect((peer, port).into())?;
+    let mut net = QuicSender::connect(&Identity::ephemeral()?, Trust::Any, (peer, port).into())?;
+    if !net.wait_connected(Duration::from_secs(2)) {
+        bail!("no answer from {peer}:{port}. Is `nexora-bridge-daemon --listen` running?");
+    }
     let replies = net.replies(TIMEOUT)?;
     let mut samples = Vec::with_capacity(count as usize);
     for i in 0..count {
