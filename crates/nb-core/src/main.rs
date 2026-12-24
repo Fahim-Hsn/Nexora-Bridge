@@ -13,10 +13,11 @@ use args::Mode;
 use nb_core::config::Config;
 use nb_core::held::Held;
 use nb_core::layout::{Edge, PEER_SIDE};
+use nb_core::peers::{Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
-use nb_net::{Identity, QuicReceiver, QuicSender};
+use nb_net::{Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{InputInjector, ScreenInfo};
 
 fn main() -> anyhow::Result<()> {
@@ -50,6 +51,7 @@ fn main() -> anyhow::Result<()> {
     ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
 
     match args.mode {
+        Mode::Pair(ip) => pair(ip, &config)?,
         Mode::Link(ip) => link(ip, config, &stop)?,
         Mode::Listen { allow, dry_run } => {
             let (mut net, mut receiver) = listen(allow, &config, dry_run)?;
@@ -89,6 +91,7 @@ fn listen(
     dry_run: bool,
 ) -> anyhow::Result<(QuicReceiver, LocalReceiver)> {
     let port = config.port;
+    let trust = trust_for(allow)?;
     let held = Held::default();
     let injector: Box<dyn InputInjector> = if dry_run {
         Box::new(platform::NullInjector)
@@ -98,7 +101,7 @@ fn listen(
         injector
     };
     let identity = identity()?;
-    let net = QuicReceiver::bind(&identity, allow, port, POLL)
+    let net = QuicReceiver::bind(&identity, trust, allow, port, POLL)
         .with_context(|| format!("could not listen on UDP port {port}"))?;
     tracing::info!(%allow, port, dry_run, "listening");
     if allow.is_loopback() {
@@ -119,7 +122,7 @@ fn listen(
 fn control(ip: IpAddr, config: Config, link: &Link, stop: &AtomicBool) -> anyhow::Result<()> {
     let peer = SocketAddr::from((ip, config.port));
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
-    let mut net = QuicSender::connect(peer)?;
+    let mut net = QuicSender::connect(&identity()?, trust_for(ip)?, peer)?;
     let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
     let mut router = Router::new(edge, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
@@ -129,6 +132,58 @@ fn control(ip: IpAddr, config: Config, link: &Link, stop: &AtomicBool) -> anyhow
     capture.set_grab(false);
     capture.stop();
     Ok(result?)
+}
+
+/// Only paired computers, except on loopback, which only this computer can reach.
+fn trust_for(peer: IpAddr) -> anyhow::Result<Trust> {
+    if peer.is_loopback() {
+        return Ok(Trust::Any);
+    }
+    let peers = Peers::load()?;
+    anyhow::ensure!(
+        !peers.is_empty(),
+        "not paired with any computer yet: run `nexora-bridge-daemon --pair {peer}` here and \
+         `--pair <this computer's IP>` on the other computer, at the same time"
+    );
+    Ok(peers.trust())
+}
+
+/// How long both users have to start pairing and compare the code.
+const PAIR_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn pair(ip: IpAddr, config: &Config) -> anyhow::Result<()> {
+    let identity = identity()?;
+    let peer = SocketAddr::from((ip, config.port));
+    println!("Pairing with {peer}. Run `nexora-bridge-daemon --pair <this computer's IP>` on the other computer now.");
+    let paired = nb_net::pair(&identity, config.port, peer, PAIR_TIME, |code, id| {
+        println!();
+        println!("    Code: {code}");
+        println!();
+        println!("Other computer: device {id}");
+        ask("Does the other computer show the same code? [y/N] ")
+    })?;
+    let mut peers = Peers::load()?;
+    peers.add(Peer {
+        key: paired.key,
+        addr: Some(ip),
+    });
+    let path = peers.save()?;
+    println!(
+        "Paired with device {}. Saved in {}.",
+        paired.key.device_id(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// A yes/no question on the terminal. Anything but "y" or "yes" is no.
+fn ask(question: &str) -> bool {
+    use std::io::Write;
+    print!("{question}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok()
+        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// This device's key, made on first start. Without a secret store (other OSes) a new one

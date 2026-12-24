@@ -9,9 +9,9 @@
 //! Each side runs QUIC on its own thread with a small tokio runtime. The router and the
 //! receiver talk to it over channels, so they never wait for the network.
 //!
-//! The receiver presents a certificate made with the device key (see [`Identity`]).
-//! Until pairing exists, the client accepts any certificate: the traffic is encrypted
-//! but the peer is not verified. As before, the receiver only accepts one IP address.
+//! Both sides present a certificate made with their device key (see [`Identity`]) and
+//! accept the other only if [`Trust`] does, which normally means a paired key. The
+//! receiver also accepts one IP address only.
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -28,13 +28,12 @@ use quinn::{
     ClientConfig, Connection, ConnectionError, Endpoint, RecvStream, SendStream, ServerConfig,
     TransportConfig, TransportErrorCode,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
 use tokio::sync::Notify;
 
 use crate::identity::{Identity, CERT_NAME};
+use crate::trust::{PeerKey, Trust, Verifier};
 
 /// Messages waiting for the network thread. Same size as the capture channel.
 const QUEUE: usize = 1024;
@@ -152,83 +151,60 @@ fn transport() -> Arc<TransportConfig> {
 /// Deprecated because it has no post-quantum key exchange; between two devices on a LAN
 /// that is accepted for now.
 #[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn server_config(identity: &Identity) -> io::Result<ServerConfig> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+pub(crate) fn server_config(
+    identity: &Identity,
+    trust: Trust,
+    alpn: Vec<u8>,
+) -> io::Result<ServerConfig> {
+    let provider = provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
-        .with_no_client_auth()
+        .with_client_cert_verifier(Verifier::new(trust, provider))
         .with_single_cert(vec![identity.cert()], identity.private_key())
         .map_err(io::Error::other)?;
-    tls.alpn_protocols = vec![alpn()];
+    tls.alpn_protocols = vec![alpn];
     let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(transport());
     Ok(config)
 }
 
-fn client_config() -> io::Result<ClientConfig> {
+pub(crate) fn client_config(
+    identity: &Identity,
+    trust: Trust,
+    alpn: Vec<u8>,
+) -> io::Result<ClientConfig> {
     let provider = provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![alpn()];
+        .with_custom_certificate_verifier(Verifier::new(trust, provider))
+        .with_client_auth_cert(vec![identity.cert()], identity.private_key())
+        .map_err(io::Error::other)?;
+    tls.alpn_protocols = vec![alpn];
     let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = ClientConfig::new(Arc::new(crypto));
     config.transport_config(transport());
     Ok(config)
 }
 
-/// Accepts any certificate, but still checks that the peer owns its key. Replaced by a
-/// verifier that pins the paired peer's key in the pairing task.
-#[derive(Debug)]
-struct AnyCertificate(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for AnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.0.signature_verification_algorithms;
-        verify_tls12_signature(message, cert, dss, algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.0.signature_verification_algorithms;
-        verify_tls13_signature(message, cert, dss, algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
+/// The key the other side of a connection proved it owns.
+pub(crate) fn peer_key(conn: &Connection) -> Option<PeerKey> {
+    let certs = conn
+        .peer_identity()?
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .ok()?;
+    PeerKey::of_cert(certs.first()?)
 }
 
 /// Did the handshake fail because the peer speaks another protocol version?
-fn is_version_mismatch(e: &ConnectionError) -> bool {
+pub(crate) fn is_version_mismatch(e: &ConnectionError) -> bool {
     let code = match e {
         ConnectionError::TransportError(t) => t.code,
         ConnectionError::ConnectionClosed(c) => c.error_code,
@@ -321,13 +297,14 @@ pub struct QuicSender {
 impl QuicSender {
     /// Returns at once; until the peer answers, [`send`](Self::send) fails with
     /// `NotConnected`.
-    pub fn connect(peer: SocketAddr) -> io::Result<Self> {
+    /// Accepts the peer only if `trust` does; presents `identity` to it.
+    pub fn connect(identity: &Identity, trust: Trust, peer: SocketAddr) -> io::Result<Self> {
         let any: SocketAddr = if peer.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let config = client_config()?;
+        let config = client_config(identity, trust, alpn())?;
         let (queue, out) = bounded(QUEUE);
         let (reply_tx, replies) = bounded(QUEUE);
         let wake = Arc::new(Notify::new());
@@ -470,7 +447,9 @@ impl Client {
         // Whatever waited from the last connection is stale now.
         while self.out.try_recv().is_ok() {}
         self.connected.store(true, Ordering::SeqCst);
-        tracing::debug!(peer = %self.peer, "QUIC connected");
+        if let Some(key) = peer_key(&conn) {
+            tracing::debug!(peer = %self.peer, device = %key.device_id(), "QUIC connected");
+        }
 
         let writer = async {
             loop {
@@ -542,6 +521,7 @@ impl QuicReceiver {
     /// With a loopback `allowed` address only this computer can reach the socket.
     pub fn bind(
         identity: &Identity,
+        trust: Trust,
         allowed: IpAddr,
         port: u16,
         timeout: Duration,
@@ -551,7 +531,7 @@ impl QuicReceiver {
             IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
             IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
-        let config = server_config(identity)?;
+        let config = server_config(identity, trust, alpn())?;
         let (incoming_tx, incoming) = bounded(QUEUE);
         let (queue, out) = bounded(QUEUE);
         let wake = Arc::new(Notify::new());
@@ -750,8 +730,9 @@ mod tests {
     }
 
     fn pair() -> (QuicSender, QuicReceiver) {
-        let rx = QuicReceiver::bind(&id(), LOCAL, 0, Duration::from_millis(300)).unwrap();
-        let tx = QuicSender::connect(rx.local_addr().unwrap()).unwrap();
+        let rx =
+            QuicReceiver::bind(&id(), Trust::Any, LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let tx = QuicSender::connect(&id(), Trust::Any, rx.local_addr().unwrap()).unwrap();
         assert!(tx.wait_connected(WAIT), "no connection");
         (tx, rx)
     }
@@ -804,7 +785,7 @@ mod tests {
     fn a_restarted_sender_starts_a_new_session() {
         let (tx, mut rx) = pair();
         drop(tx);
-        let mut tx = QuicSender::connect(rx.local_addr().unwrap()).unwrap();
+        let mut tx = QuicSender::connect(&id(), Trust::Any, rx.local_addr().unwrap()).unwrap();
         assert!(tx.wait_connected(WAIT));
         tx.send(&Msg::ReleaseAll).unwrap();
         assert!(matches!(
@@ -819,9 +800,10 @@ mod tests {
 
     #[test]
     fn the_sender_reconnects_when_the_receiver_comes_back() {
-        let rx = QuicReceiver::bind(&id(), LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let rx =
+            QuicReceiver::bind(&id(), Trust::Any, LOCAL, 0, Duration::from_millis(300)).unwrap();
         let addr = rx.local_addr().unwrap();
-        let tx = QuicSender::connect(addr).unwrap();
+        let tx = QuicSender::connect(&id(), Trust::Any, addr).unwrap();
         assert!(tx.wait_connected(WAIT));
         drop(rx);
         let end = Instant::now() + WAIT;
@@ -829,14 +811,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!tx.is_connected(), "the closed receiver was not noticed");
-        let _rx =
-            QuicReceiver::bind(&id(), LOCAL, addr.port(), Duration::from_millis(300)).unwrap();
+        let _rx = QuicReceiver::bind(
+            &id(),
+            Trust::Any,
+            LOCAL,
+            addr.port(),
+            Duration::from_millis(300),
+        )
+        .unwrap();
         assert!(tx.wait_connected(WAIT), "no reconnect");
     }
 
     #[test]
     fn sending_without_a_peer_fails_at_once() {
-        let mut tx = QuicSender::connect((LOCAL, 9).into()).unwrap();
+        let mut tx = QuicSender::connect(&id(), Trust::Any, (LOCAL, 9).into()).unwrap();
         let err = tx.send(&Msg::ReleaseAll).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotConnected);
     }
@@ -844,11 +832,37 @@ mod tests {
     #[test]
     fn other_addresses_are_rejected() {
         let allowed = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let mut rx = QuicReceiver::bind(&id(), allowed, 0, Duration::from_millis(300)).unwrap();
+        let mut rx =
+            QuicReceiver::bind(&id(), Trust::Any, allowed, 0, Duration::from_millis(300)).unwrap();
         let port = rx.local_addr().unwrap().port();
-        let tx = QuicSender::connect((LOCAL, port).into()).unwrap();
+        let tx = QuicSender::connect(&id(), Trust::Any, (LOCAL, port).into()).unwrap();
         assert_eq!(next(&mut rx), Incoming::Rejected(LOCAL));
         assert!(!tx.is_connected());
+    }
+
+    #[test]
+    fn paired_devices_connect() {
+        let (mac, pc) = (id(), id());
+        let rx = QuicReceiver::bind(&pc, Trust::paired([key(&mac)]), LOCAL, 0, WAIT).unwrap();
+        let tx = QuicSender::connect(&mac, Trust::paired([key(&pc)]), rx.local_addr().unwrap());
+        assert!(tx.unwrap().wait_connected(WAIT));
+    }
+
+    #[test]
+    fn an_unpaired_device_is_refused_on_both_ends() {
+        let (mac, pc, stranger) = (id(), id(), id());
+        // The receiver does not know the sender.
+        let rx = QuicReceiver::bind(&pc, Trust::paired([key(&mac)]), LOCAL, 0, WAIT).unwrap();
+        let tx = QuicSender::connect(&stranger, Trust::Any, rx.local_addr().unwrap()).unwrap();
+        assert!(!tx.wait_connected(Duration::from_secs(1)));
+        // The sender does not know the receiver.
+        let rx = QuicReceiver::bind(&stranger, Trust::Any, LOCAL, 0, WAIT).unwrap();
+        let tx = QuicSender::connect(&mac, Trust::paired([key(&pc)]), rx.local_addr().unwrap());
+        assert!(!tx.unwrap().wait_connected(Duration::from_secs(1)));
+    }
+
+    fn key(identity: &Identity) -> PeerKey {
+        PeerKey(identity.public_key().try_into().unwrap())
     }
 
     #[test]
