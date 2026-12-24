@@ -37,12 +37,12 @@ Current branch: feat/v0.4-reliability
 - [x] 🧑 Pair once, restart the router / change the IP → reconnects by itself — Fahim, 2026-12-25: everything works, and after a router restart both daemons connected again by themselves (Windows log: lost 20:06:01 UTC, connected again 20:09:55 and 20:09:57 while the router came back, 20 edge returns, no errors). Changed IP, 2026-12-25, both daemons on 9e0f13e: Fahim gave the Mac 192.168.0.50 by hand; the Windows log shows the connection lost at 20:22:28 UTC, mDNS reporting the new address at 20:22:32, `peers.toml` updated, and both directions connected again at 20:22:33
 
 ## v0.4 tasks
-- [ ] [any] Session state machine exactly as in ARCHITECTURE.md, every transition logged with its reason
-- [ ] [any] Heartbeat 500 ms, 2 s timeout, backoff 0.5/1/2/5 s
+- [x] [any] Session state machine exactly as in ARCHITECTURE.md, every transition logged with its reason — `nb-core/src/session.rs`, one per direction; `Discovered` is left out because pairing is a separate run (DECISIONS 2026-12-25)
+- [x] [any] Heartbeat 500 ms, 2 s timeout, backoff 0.5/1/2/5 s — `nb-net/src/quic.rs`; the wait ends early for a new address, a connection from the peer, or wake-up
 - [ ] [mac] Wake handling (NSWorkspaceDidWakeNotification), permission polling
-- [ ] [win] Suspend/resume handling, hook watchdog
-- [ ] [any] `tracing` logs, daily rotation (7 days / 20 MB), 5000-event ring buffer; keystrokes never logged
-- [ ] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s
+- [x] [win] Suspend/resume handling, hook watchdog — `power.rs` (registration and callback tested, not yet a real sleep: that is part of the gate); watchdog in `capture.rs`, tested with the real hooks (removed on purpose, back in 2 s)
+- [x] [any] `tracing` logs, daily rotation (7 days / 20 MB), 5000-event ring buffer; keystrokes never logged — `nb-core/src/logs.rs`, folder `logs` next to `config.toml`; crash report checked with a daemon that stops with an error, not with a real panic
+- [x] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s — `nb-core/tests/chaos.rs`, 5 % loss, up to 25 ms delay, outages of 0.3, 2.5 and 4 s; 20 of 20 repeated runs pass on Windows
 - [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time
 
 ## Waiting for Fahim
@@ -50,7 +50,10 @@ Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-v0.3 merged into `main` (PR #3, 2026-12-25). v0.4 started on `feat/v0.4-reliability`.
+macOS: the last coding task of v0.4 is `[mac]`.
+1. Sleep and wake-up: implement `platform::watch_power` (`nb-core/src/platform.rs`) for macOS with `NSWorkspaceWillSleepNotification` / `NSWorkspaceDidWakeNotification` (or `IORegisterForSystemPower`, which needs no AppKit). It passes `PowerEvent::Suspend` / `Resume` on; the shared code does the rest. Until then the daemon logs "sleep and wake-up are not noticed". Re-enable the event tap after waking.
+2. Permission polling: `AXIsProcessTrusted` every 10 s; log a warning when the permission is lost, and give control back.
+3. Run `cargo test --all` there, then open the PR and write the steps for the gate (24 h soak, 10 sleep/wake cycles) under "Waiting for Fahim".
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
