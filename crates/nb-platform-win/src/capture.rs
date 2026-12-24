@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Sender};
@@ -19,11 +19,15 @@ use nb_platform::{
 use nb_protocol::keymap::hid_from_win;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_SWITCHDESKTOP,
+};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer, PeekMessageW,
     PostThreadMessageW, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
@@ -40,11 +44,20 @@ use crate::screens::{use_physical_pixels, WinScreens};
 /// Thread message: a grab has started.
 const WM_GRABBED: u32 = WM_APP;
 const RETRY_MS: u32 = 10;
+/// How often the hooks are checked, see [`Session::check_hooks`].
+const WATCHDOG_MS: u32 = 1000;
+/// Input this much newer than the last hook call means the hooks are gone.
+const DEAD_AFTER_MS: u32 = 1000;
+/// Test only: remove the hooks behind the watchdog's back, as Windows does.
+#[cfg(test)]
+const WM_TEST_LOSE_HOOKS: u32 = WM_APP + 1;
 
 /// Swallow local mouse input? Static because hook callbacks get no user data. A crash ends
 /// the grab too: Windows removes the hooks of a dead process.
 static GRAB: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// How often the watchdog has put the hooks back, for diagnostics.
+pub static HOOK_REINSTALLS: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     // Hook callbacks get no user data, so what they need lives here, on their thread.
@@ -56,6 +69,8 @@ thread_local! {
     static KEYS: Cell<Routed> = Cell::default();
     /// `GetTickCount` when the cursor was last moved to the center.
     static CENTERED_AT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Time stamp of the last event any hook saw, injected ones included.
+    static LAST_HOOK: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Captures mouse, wheel and keyboard.
@@ -145,10 +160,13 @@ impl Drop for Running {
 
 /// Everything the capture thread has registered with Windows. Fields drop in order.
 struct Session {
-    _mouse: Hook,
-    _keyboard: Hook,
+    /// `None` after the watchdog failed to put them back; it tries again.
+    hooks: Option<(Hook, Hook)>,
     _desktop: DesktopWatch,
     _timer: TimerResolution,
+    watchdog: usize,
+    /// `LAST_HOOK` as the watchdog set it. Unchanged: the new hooks have seen nothing yet.
+    reinstalled_at: Option<u32>,
 }
 
 impl Session {
@@ -161,27 +179,123 @@ impl Session {
         // SAFETY: the message is valid to write to.
         unsafe { PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE) };
         OUTBOX.set(Some(Outbox::new(tx)));
+        // SAFETY: no preconditions.
+        LAST_HOOK.set(unsafe { GetTickCount() });
+        // SAFETY: a thread timer without a callback; it posts WM_TIMER to this thread.
+        let watchdog = unsafe { SetTimer(null_mut(), 0, WATCHDOG_MS, None) };
         Ok(Self {
-            _mouse: Hook::install(WH_MOUSE_LL, Some(mouse_hook), "mouse hook")?,
-            _keyboard: Hook::install(WH_KEYBOARD_LL, Some(keyboard_hook), "keyboard hook")?,
+            hooks: Some(install_hooks()?),
             _desktop: DesktopWatch::start()?,
             _timer: TimerResolution::one_ms(),
+            watchdog,
+            reinstalled_at: None,
         })
     }
 
-    fn run(self) {
+    fn run(mut self) {
         let mut msg = MSG::default();
         // SAFETY: `msg` is valid to write to. 0 is WM_QUIT, -1 an error.
         while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
             match msg.message {
                 WM_GRABBED => center_cursor(),
+                WM_TIMER if msg.wParam == self.watchdog => self.check_hooks(),
                 WM_TIMER => retry(),
+                #[cfg(test)]
+                WM_TEST_LOSE_HOOKS => {
+                    if let Some((mouse, keyboard)) = &self.hooks {
+                        mouse.unhook();
+                        keyboard.unhook();
+                    }
+                }
                 _ => {}
             }
             // Calls `desktop_switched`.
             // SAFETY: `msg` was filled in by GetMessageW.
             unsafe { DispatchMessageW(&msg) };
         }
+    }
+}
+
+impl Session {
+    /// Windows removes a low-level hook without telling anyone when its callback is slow
+    /// (`LowLevelHooksTimeout`), for example while the machine is swapping. Input then
+    /// stops reaching the daemon. So: if Windows saw input that the hooks did not, put them
+    /// back.
+    fn check_hooks(&mut self) {
+        if self.hooks.is_some() {
+            let Some(last_input) = last_input_tick() else {
+                return;
+            };
+            // The lock screen and UAC have input of their own that no hook sees.
+            if !hooks_look_dead(last_input, LAST_HOOK.get()) || !input_desktop_is_ours() {
+                return;
+            }
+            // While a program that runs as administrator has the focus, Windows keeps its
+            // input from the hooks, and new ones do not help. Say it once, not every second.
+            if self.reinstalled_at != Some(LAST_HOOK.get()) {
+                tracing::warn!("the input hooks see no input; installing them again");
+            }
+        }
+        // The old ones go first, or every event would arrive twice.
+        self.hooks = None;
+        match install_hooks() {
+            Ok(hooks) => {
+                self.hooks = Some(hooks);
+                HOOK_REINSTALLS.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: no preconditions.
+                let now = unsafe { GetTickCount() };
+                LAST_HOOK.set(now);
+                self.reinstalled_at = Some(now);
+                // Releases happened while nobody listened.
+                release_held();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not install the input hooks; trying again")
+            }
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the timer was created on this thread and is removed once.
+        unsafe { KillTimer(null_mut(), self.watchdog) };
+    }
+}
+
+fn install_hooks() -> Result<(Hook, Hook)> {
+    Ok((
+        Hook::install(WH_MOUSE_LL, Some(mouse_hook), "mouse hook")?,
+        Hook::install(WH_KEYBOARD_LL, Some(keyboard_hook), "keyboard hook")?,
+    ))
+}
+
+/// Was there input clearly after the last event a hook saw? Both are `GetTickCount` values,
+/// which wrap after 49 days.
+fn hooks_look_dead(last_input: u32, last_hook: u32) -> bool {
+    last_input.wrapping_sub(last_hook) as i32 > DEAD_AFTER_MS as i32
+}
+
+/// When Windows last saw input in this session, from any device or program.
+fn last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is valid to write to and has its size set.
+    (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
+}
+
+/// `false` while the lock screen, Ctrl+Alt+Del or UAC has the input.
+fn input_desktop_is_ours() -> bool {
+    // SAFETY: no pointers; the handle is closed right away.
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
+        if desktop.is_null() {
+            return false;
+        }
+        CloseDesktop(desktop);
+        true
     }
 }
 
@@ -228,6 +342,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, `lparam` points to a MSLLHOOKSTRUCT during this call.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        LAST_HOOK.set(info.time);
         let grab = GRAB.load(Ordering::SeqCst);
         if on_mouse(wparam as u32, info, grab, WinScreens.cursor_pos()) {
             return 1;
@@ -339,6 +454,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, `lparam` points to a KBDLLHOOKSTRUCT during this call.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        LAST_HOOK.set(info.time);
         if on_key(info, GRAB.load(Ordering::SeqCst)) {
             return 1;
         }
@@ -448,9 +564,19 @@ impl Hook {
     }
 }
 
+impl Hook {
+    /// Test only: what Windows does to a slow hook. `drop` then fails quietly.
+    #[cfg(test)]
+    fn unhook(&self) {
+        // SAFETY: the handle came from SetWindowsHookExW; unhooking twice only fails.
+        unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
 impl Drop for Hook {
     fn drop(&mut self) {
-        // SAFETY: the handle came from SetWindowsHookExW and is released once.
+        // SAFETY: the handle came from SetWindowsHookExW and is released once (twice only
+        // in a test, where the second call fails).
         unsafe { UnhookWindowsHookEx(self.0) };
     }
 }
@@ -649,6 +775,65 @@ mod tests {
             )
         };
         assert_eq!(during, center);
+    }
+
+    #[test]
+    fn dead_hooks_are_noticed_across_the_wrap_of_the_clock() {
+        assert!(!hooks_look_dead(5000, 5000));
+        assert!(!hooks_look_dead(5000, 4500), "a moment later is normal");
+        assert!(
+            !hooks_look_dead(4000, 5000),
+            "a hook event after the last input"
+        );
+        assert!(hooks_look_dead(7000, 5000));
+        assert!(hooks_look_dead(500, u32::MAX - 1000), "across the wrap");
+        assert!(!hooks_look_dead(100, u32::MAX - 100));
+    }
+
+    #[test]
+    #[ignore = "removes the real hooks and moves the real cursor; run by hand"]
+    fn lost_hooks_come_back() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+        };
+        let nudge = |dx| {
+            let mi = MOUSEINPUT {
+                dx,
+                dwFlags: MOUSEEVENTF_MOVE,
+                ..Default::default()
+            };
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 { mi },
+            };
+            // SAFETY: one valid element with its real size.
+            unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        };
+        let (tx, _rx) = bounded(1024);
+        let mut capture = WinCapture::new();
+        capture.start(tx).unwrap();
+        let before = HOOK_REINSTALLS.load(Ordering::SeqCst);
+        let (id, _) = capture.thread.as_ref().unwrap();
+        // SAFETY: posting to a thread needs no pointers.
+        unsafe { PostThreadMessageW(*id, WM_TEST_LOSE_HOOKS, 0, 0) };
+        let start = std::time::Instant::now();
+        let mut back = false;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            nudge(1);
+            nudge(-1);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if HOOK_REINSTALLS.load(Ordering::SeqCst) > before {
+                back = true;
+                break;
+            }
+        }
+        capture.stop();
+        assert!(back, "the watchdog did not put the hooks back");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
