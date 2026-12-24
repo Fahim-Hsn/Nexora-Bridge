@@ -28,7 +28,7 @@ Current branch: feat/v0.3-quic
 - [x] 🧑 One hour of real use both ways, zero stuck keys — Fahim, 2026-12-24: no stuck keys. Mac log 14:47–16:25 UTC: 19 switches Mac → Windows (16 back over the edge, 3 by hotkey), 22 visits Windows → Mac, no errors; it ends with `peer lost` when the test was over
 
 ## v0.3 tasks
-- [ ] [any] QUIC (`quinn`): control stream + datagrams; replaces UDP
+- [x] [any] QUIC (`quinn`): control stream + datagrams; replaces UDP — `nb-net/src/quic.rs`, see DECISIONS 2026-12-25; one connection per direction, reconnects every 0.5 s, version in the ALPN. Loopback against a dry-run daemon (release, macOS): p50 0.43 ms, p99 1.2–1.4 ms, nothing lost (UDP had p50 0.20, p99 0.6–0.8); RSS 9 MB. Not yet tried between the real machines or built with the MSYS2 toolchain
 - [ ] [any] Ed25519 device identity
 - [ ] [mac] Device key in the Keychain
 - [x] [win] Device key protected with DPAPI — `WinSecretStore` (`nb-platform-win/src/secrets.rs`) behind the new `SecretStore` trait: one file per secret in `%APPDATA%\NexoraBridge`, `CryptProtectData` for the current user plus app-specific entropy; round trip, tampering and wrong entropy tested on Windows. Not used yet: the identity module will store the key with it
