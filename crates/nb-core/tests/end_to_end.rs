@@ -12,7 +12,7 @@ use nb_core::layout::{Edge, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
-use nb_net::{QuicReceiver, QuicSender};
+use nb_net::{Identity, QuicReceiver, QuicSender};
 use nb_platform::{Button, Display, InputCapture, InputInjector, RawEvent, Result, ScreenInfo};
 
 const SCREEN: Display = Display {
@@ -106,7 +106,13 @@ fn wait_for(what: &str, cond: impl Fn() -> bool) {
 fn switch_click_and_lose_the_peer() {
     let fake = Fake::default();
     let (stop_rx, stop_tx) = (AtomicBool::new(false), AtomicBool::new(false));
-    let mut server = QuicReceiver::bind(Ipv4Addr::LOCALHOST.into(), 0, POLL).unwrap();
+    let mut server = QuicReceiver::bind(
+        &Identity::ephemeral().unwrap(),
+        Ipv4Addr::LOCALHOST.into(),
+        0,
+        POLL,
+    )
+    .unwrap();
     let mut client = QuicSender::connect(server.local_addr().unwrap()).unwrap();
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
 
@@ -214,7 +220,15 @@ impl Machine {
 fn both_machines_can_control_each_other() {
     let stop = AtomicBool::new(false);
     let mut nets: Vec<_> = (0..2)
-        .map(|_| QuicReceiver::bind(Ipv4Addr::LOCALHOST.into(), 0, POLL).unwrap())
+        .map(|_| {
+            QuicReceiver::bind(
+                &Identity::ephemeral().unwrap(),
+                Ipv4Addr::LOCALHOST.into(),
+                0,
+                POLL,
+            )
+            .unwrap()
+        })
         .collect();
     let addrs: Vec<_> = nets.iter().map(|n| n.local_addr().unwrap()).collect();
     // Keeps the channels open until the threads have stopped; a closed one is an error.

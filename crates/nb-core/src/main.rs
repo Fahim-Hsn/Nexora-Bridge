@@ -16,7 +16,7 @@ use nb_core::layout::{Edge, PEER_SIDE};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
-use nb_net::{QuicReceiver, QuicSender};
+use nb_net::{Identity, QuicReceiver, QuicSender};
 use nb_platform::{InputInjector, ScreenInfo};
 
 fn main() -> anyhow::Result<()> {
@@ -97,7 +97,8 @@ fn listen(
         release_on_panic(held.clone());
         injector
     };
-    let net = QuicReceiver::bind(allow, port, POLL)
+    let identity = identity()?;
+    let net = QuicReceiver::bind(&identity, allow, port, POLL)
         .with_context(|| format!("could not listen on UDP port {port}"))?;
     tracing::info!(%allow, port, dry_run, "listening");
     if allow.is_loopback() {
@@ -128,6 +129,21 @@ fn control(ip: IpAddr, config: Config, link: &Link, stop: &AtomicBool) -> anyhow
     capture.set_grab(false);
     capture.stop();
     Ok(result?)
+}
+
+/// This device's key, made on first start. Without a secret store (other OSes) a new one
+/// is made at every start.
+fn identity() -> anyhow::Result<Identity> {
+    let identity = match platform::secret_store() {
+        Ok(store) => Identity::load_or_create(&*store).context("could not load the device key")?,
+        Err(nb_platform::PlatformError::Unsupported) => {
+            tracing::warn!("no secret store on this OS; the device key lasts until exit");
+            Identity::ephemeral()?
+        }
+        Err(e) => return Err(e).context("could not open the secret store"),
+    };
+    tracing::info!(device_id = %identity.device_id(), "device identity");
+    Ok(identity)
 }
 
 /// Release held keys and buttons before a crash. Needed because release builds abort on panic,

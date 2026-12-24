@@ -9,10 +9,12 @@ mod keyboard;
 mod lock;
 mod screens;
 mod scroll;
+mod secrets;
 
 pub use capture::MacCapture;
 pub use injector::MacInjector;
 pub use screens::MacScreens;
+pub use secrets::MacSecretStore;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {

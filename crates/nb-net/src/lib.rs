@@ -1,8 +1,10 @@
 //! Networking: QUIC (quinn) between two peers. Later in v0.3: device identity, PIN
 //! pairing and mDNS discovery. See docs/ARCHITECTURE.md.
 
+mod identity;
 mod quic;
 
+pub use identity::{DeviceId, Identity, IdentityError, KEY_NAME};
 pub use quic::{decode, Incoming, QuicReceiver, QuicSender, Replies};
 
 /// Default port (UDP, used by QUIC).

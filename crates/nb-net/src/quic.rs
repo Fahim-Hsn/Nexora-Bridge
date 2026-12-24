@@ -9,9 +9,9 @@
 //! Each side runs QUIC on its own thread with a small tokio runtime. The router and the
 //! receiver talk to it over channels, so they never wait for the network.
 //!
-//! Until pairing exists (v0.3), each start makes a new self-signed certificate and the
-//! client accepts any certificate: the traffic is encrypted but the peer is not
-//! verified. As before, the receiver only accepts one IP address.
+//! The receiver presents a certificate made with the device key (see [`Identity`]).
+//! Until pairing exists, the client accepts any certificate: the traffic is encrypted
+//! but the peer is not verified. As before, the receiver only accepts one IP address.
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -30,12 +30,12 @@ use quinn::{
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::sync::Notify;
 
-/// The name the certificate is made for. Not checked; the peer is found by IP.
-const SERVER_NAME: &str = "nexora-bridge";
+use crate::identity::{Identity, CERT_NAME};
+
 /// Messages waiting for the network thread. Same size as the capture channel.
 const QUEUE: usize = 1024;
 /// Time between connection attempts while the peer is not there.
@@ -156,15 +156,12 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn server_config() -> io::Result<ServerConfig> {
-    let cert =
-        rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()]).map_err(io::Error::other)?;
-    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+fn server_config(identity: &Identity) -> io::Result<ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_no_client_auth()
-        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .with_single_cert(vec![identity.cert()], identity.private_key())
         .map_err(io::Error::other)?;
     tls.alpn_protocols = vec![alpn()];
     let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
@@ -454,7 +451,7 @@ impl Client {
     async fn session(&self) -> io::Result<()> {
         let connecting = self
             .endpoint
-            .connect(self.peer, SERVER_NAME)
+            .connect(self.peer, CERT_NAME)
             .map_err(io::Error::other)?;
         let conn = match connecting.await {
             Ok(conn) => conn,
@@ -543,13 +540,18 @@ pub struct QuicReceiver {
 
 impl QuicReceiver {
     /// With a loopback `allowed` address only this computer can reach the socket.
-    pub fn bind(allowed: IpAddr, port: u16, timeout: Duration) -> io::Result<Self> {
+    pub fn bind(
+        identity: &Identity,
+        allowed: IpAddr,
+        port: u16,
+        timeout: Duration,
+    ) -> io::Result<Self> {
         let local: IpAddr = match allowed {
             ip if ip.is_loopback() => ip,
             IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
             IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
-        let config = server_config()?;
+        let config = server_config(identity)?;
         let (incoming_tx, incoming) = bounded(QUEUE);
         let (queue, out) = bounded(QUEUE);
         let wake = Arc::new(Notify::new());
@@ -743,8 +745,12 @@ mod tests {
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const WAIT: Duration = Duration::from_secs(5);
 
+    fn id() -> Identity {
+        Identity::ephemeral().unwrap()
+    }
+
     fn pair() -> (QuicSender, QuicReceiver) {
-        let rx = QuicReceiver::bind(LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let rx = QuicReceiver::bind(&id(), LOCAL, 0, Duration::from_millis(300)).unwrap();
         let tx = QuicSender::connect(rx.local_addr().unwrap()).unwrap();
         assert!(tx.wait_connected(WAIT), "no connection");
         (tx, rx)
@@ -813,7 +819,7 @@ mod tests {
 
     #[test]
     fn the_sender_reconnects_when_the_receiver_comes_back() {
-        let rx = QuicReceiver::bind(LOCAL, 0, Duration::from_millis(300)).unwrap();
+        let rx = QuicReceiver::bind(&id(), LOCAL, 0, Duration::from_millis(300)).unwrap();
         let addr = rx.local_addr().unwrap();
         let tx = QuicSender::connect(addr).unwrap();
         assert!(tx.wait_connected(WAIT));
@@ -823,7 +829,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!tx.is_connected(), "the closed receiver was not noticed");
-        let _rx = QuicReceiver::bind(LOCAL, addr.port(), Duration::from_millis(300)).unwrap();
+        let _rx =
+            QuicReceiver::bind(&id(), LOCAL, addr.port(), Duration::from_millis(300)).unwrap();
         assert!(tx.wait_connected(WAIT), "no reconnect");
     }
 
@@ -837,7 +844,7 @@ mod tests {
     #[test]
     fn other_addresses_are_rejected() {
         let allowed = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let mut rx = QuicReceiver::bind(allowed, 0, Duration::from_millis(300)).unwrap();
+        let mut rx = QuicReceiver::bind(&id(), allowed, 0, Duration::from_millis(300)).unwrap();
         let port = rx.local_addr().unwrap().port();
         let tx = QuicSender::connect((LOCAL, port).into()).unwrap();
         assert_eq!(next(&mut rx), Incoming::Rejected(LOCAL));
