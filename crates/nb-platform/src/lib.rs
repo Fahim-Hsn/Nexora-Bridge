@@ -112,3 +112,46 @@ pub trait ScreenInfo {
     fn displays(&self) -> Vec<Display>;
     fn cursor_pos(&self) -> (i32, i32);
 }
+
+/// Keeps small secrets, such as the device's private key, where only this user can read them.
+pub trait SecretStore: Send {
+    /// `None` if nothing is stored under `name`.
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>>;
+    /// Replaces what was stored under `name`.
+    fn save(&self, name: &str, secret: &[u8]) -> Result<()>;
+    /// Nothing stored is not an error.
+    fn delete(&self, name: &str) -> Result<()>;
+}
+
+/// Can `name` be used with a [`SecretStore`]? 1 to 64 ASCII letters, digits, `-` or `_`, so
+/// that it is safe as a file name and as a Keychain account.
+pub fn is_secret_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_names_are_safe_file_names() {
+        for good in ["device-key", "a", "peer_01", &"x".repeat(64)] {
+            assert!(is_secret_name(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "../key",
+            "a/b",
+            "a\\b",
+            "key.dpapi",
+            "schlüssel",
+            "a b",
+            &"x".repeat(65),
+        ] {
+            assert!(!is_secret_name(bad), "{bad:?}");
+        }
+    }
+}
