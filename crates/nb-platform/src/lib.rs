@@ -51,6 +51,13 @@ pub enum RawEvent {
     },
 }
 
+/// The computer goes to sleep or has woken up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerEvent {
+    Suspend,
+    Resume,
+}
+
 pub trait InputCapture: Send {
     /// Start the capture thread; events go to `tx`. The hook callback must never block.
     fn start(&mut self, tx: Sender<RawEvent>) -> Result<()>;

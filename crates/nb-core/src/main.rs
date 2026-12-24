@@ -65,6 +65,7 @@ fn main() -> anyhow::Result<()> {
                 (target.trust, Allow::Ip(allow), discovery)
             };
             let (mut net, mut receiver) = listen(&identity, trust, allow, &config, dry_run)?;
+            let _power = watch_power(receiver.link());
             serve(&mut net, &mut receiver, &stop)?;
         }
         Mode::Peer(ip) => {
@@ -74,14 +75,9 @@ fn main() -> anyhow::Result<()> {
                 .peer
                 .as_ref()
                 .and_then(|_| announce(&identity, config.port));
-            control(
-                &identity,
-                &target,
-                discovery,
-                config,
-                &Link::default(),
-                &stop,
-            )?
+            let link = Arc::new(Link::default());
+            let _power = watch_power(link.clone());
+            control(&identity, &target, discovery, config, &link, &stop)?
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
@@ -108,6 +104,7 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         false,
     )?;
     let link = receiver.link();
+    let _power = watch_power(link.clone());
     std::thread::scope(|s| {
         let served = s.spawn(move || {
             let result = serve(&mut net, &mut receiver, stop);
@@ -120,6 +117,13 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         served.join().expect("receiver thread panicked")?;
         result
     })
+}
+
+/// Without it the heartbeat still notices the sleep, only later.
+fn watch_power(link: Arc<Link>) -> Option<Box<dyn std::any::Any>> {
+    platform::watch_power(Box::new(move |event| link.power(event)))
+        .inspect_err(|e| tracing::warn!("sleep and wake-up are not noticed: {e}"))
+        .ok()
 }
 
 fn listen(

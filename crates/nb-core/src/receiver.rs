@@ -14,7 +14,7 @@ use crate::config::Remap;
 use crate::held::{Held, KEY_LIMIT};
 use crate::layout::{Edge, Side};
 use crate::session::Session;
-use crate::{Link, PEER_TIMEOUT};
+use crate::{Link, Seen, PEER_TIMEOUT};
 
 /// Socket timeout for [`serve`]: how often it looks at `stop` and the heartbeat.
 pub const POLL: Duration = Duration::from_millis(250);
@@ -200,15 +200,18 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         if let Some(t) = self.last_heard {
             let silent = now.duration_since(t);
             if silent > PEER_TIMEOUT {
-                self.last_heard = None;
-                self.reset_session();
                 let ms = silent.as_millis();
-                self.session
-                    .lost(now, format_args!("nothing heard for {ms} ms"));
-                self.release_all("peer lost");
+                self.peer_gone(now, format_args!("nothing heard for {ms} ms"));
             }
         }
         self.session.tick(now);
+    }
+
+    fn peer_gone(&mut self, now: Instant, reason: impl std::fmt::Display) {
+        self.last_heard = None;
+        self.reset_session();
+        self.session.lost(now, reason);
+        self.release_all("peer lost");
     }
 
     pub fn release_all(&mut self, reason: &str) {
@@ -238,6 +241,8 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
     let mut last_rejected: Option<IpAddr> = None;
     let mut version_logged = false;
     let mut peer = None;
+    let link = receiver.link();
+    let mut suspends = Seen::new(&link.suspends);
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -275,6 +280,9 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
         // Noticed after at most `POLL`.
         if let (Some(to), Some(msg)) = (peer, receiver.hand_back()) {
             let _ = net.reply(to, &msg);
+        }
+        if suspends.changed(&link.suspends) {
+            receiver.peer_gone(Instant::now(), "this computer goes to sleep");
         }
         receiver.check_timeout(Instant::now());
     };

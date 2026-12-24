@@ -36,6 +36,8 @@ pub enum ReturnReason {
     /// Both sides switched at the same moment.
     PeerTookControl,
     Shutdown,
+    /// This computer goes to sleep.
+    Suspend,
 }
 
 /// Receives the router's actions, in order.
