@@ -400,7 +400,8 @@ impl QuicSender {
         self.connected.load(Ordering::SeqCst)
     }
 
-    /// Dial now instead of waiting for the next attempt. Does not touch a connection.
+    /// Dial now instead of waiting for the next attempt or for one that got no answer yet.
+    /// Does not touch a connection.
     pub fn redial(&self) {
         self.hurry.redial.notify_one();
     }
@@ -530,13 +531,20 @@ impl Client {
 
     /// [`session`](Self::session), cut short by [`QuicSender::reconnect`].
     async fn session_or_hurry(&self, peer: SocketAddr) -> io::Result<()> {
-        tokio::select! {
-            result = self.session(peer) => result,
-            () = self.hurry.reconnect.notified() => {
-                // Skips the wait that follows.
-                self.hurry.redial.notify_one();
-                Err(io::Error::other("reconnecting on request"))
+        let mut session = std::pin::pin!(self.session(peer));
+        loop {
+            tokio::select! {
+                result = &mut session => return result,
+                () = self.hurry.redial.notified() => {
+                    if self.connected.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                }
+                () = self.hurry.reconnect.notified() => {}
             }
+            // Skips the wait that follows.
+            self.hurry.redial.notify_one();
+            return Err(io::Error::other("dialing again on request"));
         }
     }
 
@@ -989,13 +997,31 @@ mod tests {
         let addr = rx.local_addr().unwrap();
         drop(rx);
         let tx = QuicSender::connect(&id(), Trust::Any, addr).unwrap();
-        // Attempts take 2 s and start at 0 and 2.5 s; the next one would be at 5.5 s.
-        std::thread::sleep(Duration::from_millis(4600));
+        // In the middle of the first attempt, which sends its next packet after 3 s.
+        std::thread::sleep(Duration::from_millis(1500));
         let _rx =
             QuicReceiver::bind(&id(), Trust::Any, Allow::Loopback, addr.port(), WAIT).unwrap();
         tx.redial();
         assert!(
-            tx.wait_connected(Duration::from_millis(600)),
+            tx.wait_connected(Duration::from_millis(700)),
+            "still dialing"
+        );
+    }
+
+    #[test]
+    fn a_sender_that_backs_off_can_be_hurried() {
+        let nobody = Trust::paired([key(&id())]);
+        let rx = QuicReceiver::bind(&id(), nobody, Allow::Loopback, 0, WAIT).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let tx = QuicSender::connect(&id(), Trust::Any, addr).unwrap();
+        // Refused at 0, 0.5 and 1.5 s; the next attempt would be at 3.5 s.
+        std::thread::sleep(Duration::from_millis(2000));
+        drop(rx);
+        let _rx =
+            QuicReceiver::bind(&id(), Trust::Any, Allow::Loopback, addr.port(), WAIT).unwrap();
+        tx.redial();
+        assert!(
+            tx.wait_connected(Duration::from_millis(700)),
             "still waiting"
         );
     }
