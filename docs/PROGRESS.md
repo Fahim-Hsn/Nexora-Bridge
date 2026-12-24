@@ -25,14 +25,14 @@ Current branch: feat/v0.2-keyboard
 - [x] [any] Return over the right edge of the Mac — the controlled side answers with `Enter`; works on the real Mac (11 of 11 visits in the log, one of them a minute long)
 - [x] [mac] CGEventTap capture (Mac → Windows control), re-enable on `kCGEventTapDisabledByTimeout` — `capture.rs`, `cursor.rs`; a forced tap timeout recovers by itself. The warp alone did not hold the cursor with the real trackpad (macOS 26.7), so it is now hidden during a grab, see DECISIONS 2026-12-24. Confirmed by Fahim with the real trackpad on 2026-12-24: Windows can be controlled, the Mac cursor stays hidden and does not move, it comes back at the right edge after a return (27 edge returns in the log), `Ctrl+Option+Esc` returns (log: `PanicHotkey`), and after `kill -9` during a grab the cursor and trackpad work again on the Mac
 - [x] [win] SendInput injection with `KEYEVENTF_SCANCODE`, mouse and scroll — `injector.rs`; exact cursor movement tested live, keys and clicks not yet with the real Mac
-- [ ] 🧑 One hour of real use both ways, zero stuck keys
+- [x] 🧑 One hour of real use both ways, zero stuck keys — Fahim, 2026-12-24: no stuck keys. Mac log 14:47–16:25 UTC: 19 switches Mac → Windows (16 back over the edge, 3 by hotkey), 22 visits Windows → Mac, no errors; it ends with `peer lost` when the test was over
 
 ## Waiting for Fahim
 Nothing right now.
 
 ## Blocked
 ## Next session (Windows|macOS)
-With Fahim: the hour of real use both ways. The Mac side of the return by edge and by hotkey and `kill -9` during a grab are confirmed (2026-12-24).
+v0.2 is complete; the PR to `main` waits for Fahim. After the merge: v0.3 (QUIC) on `feat/v0.3-quic`, starting with the `[any]` tasks.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
