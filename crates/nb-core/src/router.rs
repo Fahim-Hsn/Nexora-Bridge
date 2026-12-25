@@ -15,6 +15,9 @@ const COALESCE: Duration = Duration::from_millis(2);
 /// Where the cursor appears when it comes back over the edge. Right at the edge, a tremble
 /// would send it away again.
 const RETURN_INSET: i32 = 10;
+/// After the peer gave control straight back (no screen there, or it restarted), pushing on
+/// against the edge does not try again for this long; it would bounce at every movement.
+const REFUSED_HOLD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -67,6 +70,8 @@ pub struct Router {
     switch_seq: u32,
     /// Why control came back the last time.
     returned: Option<ReturnReason>,
+    /// No switch before this, see [`REFUSED_HOLD`].
+    hold_until: Option<Instant>,
 }
 
 impl Router {
@@ -86,6 +91,7 @@ impl Router {
             datagram_seq: 0,
             switch_seq: 0,
             returned: None,
+            hold_until: None,
         }
     }
 
@@ -125,7 +131,7 @@ impl Router {
                 self.pending.1 = self.pending.1.saturating_add(dy);
                 self.tick(now, out);
             }
-            RawEvent::MouseDelta { dx, .. } => self.maybe_switch(dx, out),
+            RawEvent::MouseDelta { dx, .. } => self.maybe_switch(dx, now, out),
             RawEvent::Button { btn, down } => {
                 self.held.set_button(btn, down);
                 if self.remote {
@@ -197,10 +203,22 @@ impl Router {
         self.returned = Some(reason);
     }
 
-    fn maybe_switch(&mut self, dx: i32, out: Out) {
+    /// The peer gave control back at once: it has no screen to show the cursor on, or it was
+    /// restarted while controlled.
+    pub fn peer_refused(&mut self, now: Instant, out: Out) {
+        if self.remote {
+            self.hold_until = Some(now + REFUSED_HOLD);
+        }
+        self.return_home(ReturnReason::PeerRestarted, out);
+    }
+
+    fn maybe_switch(&mut self, dx: i32, now: Instant, out: Out) {
         let (Some(edge), Some(cursor)) = (self.edge, self.cursor) else {
             return;
         };
+        if self.hold_until.is_some_and(|t| now < t) {
+            return;
+        }
         // A held button means a drag is going on.
         if edge.outward(dx) <= 0
             || !self.peer_alive
@@ -359,6 +377,21 @@ mod tests {
                 })
             ]
         );
+    }
+
+    #[test]
+    fn a_refused_switch_is_not_tried_again_at_once() {
+        let mut r = Rig::new();
+        r.send(RawEvent::MousePos { x: 0, y: 10 });
+        assert!(r.delta(-5, 0).contains(&Action::Grab(true)));
+        let now = r.now;
+        r.router.peer_refused(now, &mut |_| {});
+        assert!(!r.router.is_remote());
+        r.send(RawEvent::MousePos { x: 0, y: 10 });
+        assert_eq!(r.delta(-5, 0), [], "held off");
+        r.now += REFUSED_HOLD;
+        r.send(RawEvent::MousePos { x: 0, y: 10 });
+        assert!(r.delta(-5, 0).contains(&Action::Grab(true)), "tries again");
     }
 
     #[test]

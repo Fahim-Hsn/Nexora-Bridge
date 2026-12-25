@@ -98,9 +98,7 @@ pub fn run(
         }
 
         if heartbeat.take_peer_restarted() {
-            router.return_home(ReturnReason::PeerRestarted, &mut |a| {
-                perform(a, net, capture, link);
-            });
+            router.peer_refused(now, &mut |a| perform(a, net, capture, link));
         }
         router.set_controlled(link.controlled.load(Ordering::SeqCst), &mut |a| {
             perform(a, net, capture, link);
