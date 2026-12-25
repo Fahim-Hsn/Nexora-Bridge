@@ -72,8 +72,10 @@ impl Clipboard for WinClipboard {
         Ok(open.bytes(TEXT).map(|bytes| {
             // The memory may be larger than the text, which ends with a zero.
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes(*c))
                 .take_while(|u| *u != 0)
                 .collect();
             to_lf(&String::from_utf16_lossy(&units))
