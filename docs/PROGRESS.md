@@ -45,6 +45,12 @@ Current branch: feat/v0.4-reliability
 - [x] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s — `nb-core/tests/chaos.rs`, 5 % loss, up to 25 ms delay, outages of 0.3, 2.5 and 4 s; 20 of 20 repeated runs pass on Windows
 - [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time
 
+## v0.5 tasks (branch `feat/v0.5-clipboard`)
+- [x] [any] Text sync on a separate stream, CRLF↔LF, echo-loop guard, 50 MB limit (`clipboard_mb`) — `nb-net/src/clip.rs`, `nb-core/src/clipboard.rs`; sent when control moves, without `ClipOffer`/`ClipRequest` (DECISIONS 2026-12-25); end-to-end test both ways with fake clipboards
+- [x] [win] Win32 clipboard, skips concealed items — `nb-platform-win/src/clipboard.rs`; tested with real calls (Bangla, emoji, line ends, three kinds of secret marks) on a clipboard of its own
+- [ ] [mac] NSPasteboard behind the `Clipboard` trait (`platform::clipboard()` in `nb-core/src/platform.rs`): `changeCount`, `public.utf8-plain-text`, skip `org.nspasteboard.ConcealedType` and `org.nspasteboard.TransientType`; test on a pasteboard with a unique name, not the user's
+- [ ] 🧑 Bangla + English text copy-paste both ways
+
 ## Waiting for Fahim
 The v0.4 gate, with both daemons built from `feat/v0.4-reliability` and started with `--link` (no IP):
 1. 24 h soak: leave both running for a day and use them as usual. Afterwards, send the log folders (`logs` next to `config.toml`: `~/Library/Application Support/NexoraBridge/logs` on the Mac, `%APPDATA%\NexoraBridge\logs` on Windows). Watch for stuck keys, a cursor that stays hidden, or a switch that does not work.
