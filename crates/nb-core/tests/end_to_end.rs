@@ -220,3 +220,65 @@ fn both_machines_can_control_each_other() {
         wait_for("release", || pc.fake.has("key 0xe0 false"));
     });
 }
+
+#[test]
+fn sleep_and_a_lost_permission_give_control_back() {
+    let fake = Fake::default();
+    let (stop_rx, stop_tx) = (AtomicBool::new(false), AtomicBool::new(false));
+    let mut server = QuicReceiver::bind(
+        &Identity::ephemeral().unwrap(),
+        Trust::Any,
+        Allow::Loopback,
+        0,
+        POLL,
+    )
+    .unwrap();
+    let mut client = QuicSender::connect(
+        &Identity::ephemeral().unwrap(),
+        Trust::Any,
+        server.local_addr().unwrap(),
+    )
+    .unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
+    let link = Link::default();
+
+    std::thread::scope(|s| {
+        let _stop = (StopOnDrop(&stop_rx), StopOnDrop(&stop_tx));
+        s.spawn(|| {
+            let mut r = Receiver::new(
+                fake.clone(),
+                fake.clone(),
+                Held::default(),
+                Side::Right,
+                Remap::default(),
+            );
+            serve(&mut server, &mut r, &stop_rx).unwrap();
+        });
+        s.spawn(|| {
+            let mut router = Router::new(
+                Edge::of(&[SCREEN], Side::Left),
+                Config::default().return_hotkeys,
+            );
+            sender::run(&mut client, &fake, &rx, &mut router, &link, &stop_tx).unwrap();
+        });
+        let switch = || {
+            wait_for("switch", || {
+                tx.send(RawEvent::MousePos { x: 0, y: 0 }).unwrap();
+                tx.send(RawEvent::MouseDelta { dx: -1, dy: 0 }).unwrap();
+                fake.is_grabbed()
+            });
+        };
+
+        for (what, count) in [
+            ("sleep", &link.suspends),
+            ("lost permission", &link.permission_lost),
+        ] {
+            switch();
+            count.fetch_add(1, Ordering::SeqCst);
+            let since = Instant::now();
+            wait_for(what, || !fake.is_grabbed());
+            // The sender's loop wakes at least with every heartbeat.
+            assert!(since.elapsed() < Duration::from_secs(1), "{what}");
+        }
+    });
+}

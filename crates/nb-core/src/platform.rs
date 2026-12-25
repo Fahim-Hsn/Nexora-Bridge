@@ -63,7 +63,14 @@ pub fn watch_power(
     Ok(Box::new(nb_platform_win::WinPowerWatch::start(callback)?))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn watch_power(
+    callback: Box<dyn Fn(nb_platform::PowerEvent) + Send + Sync>,
+) -> Result<Box<dyn std::any::Any>> {
+    Ok(Box::new(nb_platform_mac::MacPowerWatch::start(callback)?))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn watch_power(
     _callback: Box<dyn Fn(nb_platform::PowerEvent) + Send + Sync>,
 ) -> Result<Box<dyn std::any::Any>> {
@@ -121,4 +128,16 @@ impl InputInjector for NullInjector {
     fn scroll(&mut self, _dx: i32, _dy: i32) -> Result<()> {
         Ok(())
     }
+}
+
+/// Whether this process may still capture and inject. Only macOS can take that away
+/// while the daemon runs (Accessibility in System Settings).
+#[cfg(target_os = "macos")]
+pub fn input_allowed() -> bool {
+    nb_platform_mac::accessibility_granted()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn input_allowed() -> bool {
+    true
 }

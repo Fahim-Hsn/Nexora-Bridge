@@ -38,6 +38,8 @@ pub enum ReturnReason {
     Shutdown,
     /// This computer goes to sleep.
     Suspend,
+    /// The OS took away the permission to capture input, so the grab may no longer work.
+    PermissionLost,
 }
 
 /// Receives the router's actions, in order.
