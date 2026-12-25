@@ -47,6 +47,9 @@ Current branch: feat/v0.4-reliability
 
 ## Waiting for Fahim
 The v0.4 gate, with both daemons built from `feat/v0.4-reliability` and started with `--link` (no IP):
+
+Soak started 2026-12-25 12:30 UTC: the Mac runs a626e2e with `--link`, both directions connected (rtt 2.6 ms), and Fahim confirmed mouse and keyboard work both ways. Earlier drops at 11:50–11:54 UTC were the old v0.3 build on the Mac going through idle sleep and a restart.
+
 1. 24 h soak: leave both running for a day and use them as usual. Afterwards, send the log folders (`logs` next to `config.toml`: `~/Library/Application Support/NexoraBridge/logs` on the Mac, `%APPDATA%\NexoraBridge\logs` on Windows). Watch for stuck keys, a cursor that stays hidden, or a switch that does not work.
 2. 10 sleep/wake cycles, about 5 on each computer: put it to sleep (Mac: Apple menu > Sleep; Windows: Start > Power > Sleep), wait at least a minute, wake it, and check that the mouse crosses over again within a few seconds without restarting anything. Note the time of each cycle.
 3. Once on the Mac (optional): remove the terminal's Accessibility permission while the Mac controls Windows. Control should come back to the Mac within 10 s, with the cursor visible. Allow it again afterwards and restart the daemon.
