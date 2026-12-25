@@ -56,6 +56,16 @@ Fahim chose the short gate: step 2 only, the 24 h soak is dropped. The first sle
 | 2 | PC | 13:16:50 (S3) | 13:17:15.7 | 13:17:19.3 | Control back to the Mac 155 ms after suspend; connected 3.6 s after wake. One SendInput "Access is denied" at suspend, harmless |
 | 3 | Mac | 20:59:38 (Apple menu > Sleep) | 21:01:57 | 21:01:58.8 | Both computers slept together. A dark wake at 21:01:32–41 connected and refused one cross ("no screen"); 1.4 s after the full wake both ways worked |
 | 4 | PC | 20:59:43.7 (S3) | 21:01:17.7 | 21:01:34.1 | The 16 s came from the Mac still being asleep; the hook watchdog reinstalled the hooks after wake |
+| 5 | PC | 21:07:41.7 (S3) | 21:16:44.7 | 21:16:48.3 | 9 min asleep; connected 3.7 s after wake |
+| 6 | Mac, lid | 21:29:50 | 21:30:20 | 21:30:21.4 | Connected 0.6 s after wake |
+| 7 | PC | 21:31:25.1 (S3) | 21:31:44.8 | 21:31:48.4 | Connected 3.7 s after wake |
+| 8 | Mac | 21:32:55 (dark wake 21:32:57–33:06) | 21:33:14 | 21:33:15.6 | One cross refused during the dark wake ("no screen"); connected 0.6 s after wake |
+| 9 | PC | 21:33:33.3 (S3) | 21:33:52.7 | 21:33:56.0 | Connected 3.3 s after wake |
+| 10 | Mac | 21:37:09 (controlled by the PC until 21:37:04) | 21:40:53 | 21:40:54.4 | 3 min 44 s asleep; control went back to the PC before sleep; after wake the PC crossed to the Mac at 21:40:58.1 and back at 21:40:58.5 |
+
+Not counted: Mac lid closes of 6 s (21:18) and 4 s (21:32:00), a Mac sleep of 14 s (21:34:41), and 21:19–21:26, when the Mac never slept. No ERROR in this run; the only WARNs were the expected "no screen" refusals and one hook watchdog reinstall on the PC after wake (21:01:42).
+
+**Gate passed: 10 of 10 (Mac 5, PC 5), 2026-12-25.** Waiting for Fahim to merge PR #4.
 
 The daemons stopped at 13:20 (PC) and 14:41 (Mac) UTC because they were children of the Claude sessions' shells; since 20:52:37 UTC Fahim runs both in his own terminals (2501712), and the count went on from there.
 
