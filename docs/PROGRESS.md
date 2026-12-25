@@ -49,14 +49,14 @@ Current branch: feat/v0.5-clipboard
 - [x] [any] Text sync on a separate stream, CRLF↔LF, echo-loop guard, 50 MB limit (`clipboard_mb`) — `nb-net/src/clip.rs`, `nb-core/src/clipboard.rs`; sent when control moves, without `ClipOffer`/`ClipRequest` (DECISIONS 2026-12-25); end-to-end test both ways with fake clipboards
 - [x] [win] Win32 clipboard, skips concealed items — `nb-platform-win/src/clipboard.rs`; tested with real calls (Bangla, emoji, line ends, three kinds of secret marks) on a clipboard of its own
 - [x] [mac] NSPasteboard behind the `Clipboard` trait — `nb-platform-mac/src/clipboard.rs` (`MacClipboard`, wired in `platform::clipboard()`): `changeCount`, `public.utf8-plain-text`, items with `org.nspasteboard.ConcealedType` or `TransientType` are left alone. Tests on a pasteboard of its own (not the user's): Bangla text with a newline and a NUL round-trips, the change count moves, a concealed item reads as `None`
-- [ ] 🧑 Bangla + English text copy-paste both ways
+- [x] 🧑 Bangla + English text copy-paste both ways — passed 2026-12-25 with both daemons on d4686e6 (started 22:00:27 PC, 22:00:33 Mac UTC). PC → Mac: 18, 92, 121 and 26 bytes; Mac → PC: 27 and 169 bytes (Bangla). Every log line matches on both sides, the clocks about 0.1 s apart; Fahim checked that each paste was the same text. No WARN, ERROR or reconnect. Lesson: what crosses is what was copied on the screen the cursor was on, whichever keyboard pressed the keys
 
 ## Waiting for Fahim
-Nothing yet; the v0.5 gate comes when the macOS clipboard is done.
+The v0.5 gate has passed; merge the v0.5 pull request.
 
 ## Blocked
 ## Next session (Windows|macOS)
-macOS: the `[mac]` clipboard task above. v0.4 is merged (PR #4, follow-ups in PR #5) and `main` is merged into this branch.
+Either: v0.6 (UI) after the v0.5 pull request is merged. Open point from v0.5: a copy made a few tens of ms before crossing may only cross on the next switch; not seen in the gate.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
