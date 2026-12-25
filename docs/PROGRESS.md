@@ -43,7 +43,7 @@ Current branch: feat/v0.4-reliability
 - [x] [win] Suspend/resume handling, hook watchdog — `power.rs` (registration and callback tested, not yet a real sleep: that is part of the gate); watchdog in `capture.rs`, tested with the real hooks (removed on purpose, back in 2 s)
 - [x] [any] `tracing` logs, daily rotation (7 days / 20 MB), 5000-event ring buffer; keystrokes never logged — `nb-core/src/logs.rs`, folder `logs` next to `config.toml`; crash report checked with a daemon that stops with an error, not with a real panic
 - [x] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s — `nb-core/tests/chaos.rs`, 5 % loss, up to 25 ms delay, outages of 0.3, 2.5 and 4 s; 20 of 20 repeated runs pass on Windows
-- [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time
+- [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time — running since 2026-12-25 12:30:24 UTC, v0.4 on both computers (PC 192.168.0.100, Mac 192.168.0.8), so it ends 2026-12-26 12:30 UTC at the earliest. Barrier still runs on the PC. Before that, with v0.3 on the Mac, the PC recovered from three short Mac sleeps (11:50 to 11:54 UTC)
 
 ## v0.5 tasks (branch `feat/v0.5-clipboard`)
 - [x] [any] Text sync on a separate stream, CRLF↔LF, echo-loop guard, 50 MB limit (`clipboard_mb`) — `nb-net/src/clip.rs`, `nb-core/src/clipboard.rs`; sent when control moves, without `ClipOffer`/`ClipRequest` (DECISIONS 2026-12-25); end-to-end test both ways with fake clipboards
