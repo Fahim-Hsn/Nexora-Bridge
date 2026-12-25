@@ -51,9 +51,25 @@ The v0.4 gate, with both daemons built from `feat/v0.4-reliability` and started 
 2. 10 sleep/wake cycles, about 5 on each computer: put it to sleep (Mac: Apple menu > Sleep; Windows: Start > Power > Sleep), wait at least a minute, wake it, and check that the mouse crosses over again within a few seconds without restarting anything. Note the time of each cycle.
 3. Once on the Mac (optional): remove the terminal's Accessibility permission while the Mac controls Windows. Control should come back to the Mac within 10 s, with the cursor visible. Allow it again afterwards and restart the daemon.
 
+Pull request, to open at https://github.com/Fahim-Hsn/Nexora-Bridge/compare/main...feat/v0.4-reliability (`gh` is not installed on the PC); merge it after the gate:
+
+> **v0.4: reliability**
+>
+> - Session state machine; every change is logged with its reason
+> - Reconnect backoff 0.5/1/2/5 s, cut short by a new address, a connection from the peer or wake-up
+> - Sleep and wake-up on Windows and macOS: control returns before sleep, the connection is made anew after it
+> - Windows: a watchdog puts lost input hooks back. macOS: the event tap is enabled again, and a lost Accessibility permission gives control back
+> - Log files (7 days, 20 MB) and crash reports with the last 5000 events; keys are never logged
+> - Chaos test: loss, delay and outages up to 4 s leave no stuck keys, and the connection is back within 3 s
+>
+> Tests: fmt, clippy and all tests pass on Windows, macOS and Ubuntu (CI). Loopback on Windows: p99 0.33 ms, 13.4 MB.
+>
+> - [ ] 24 h soak without stuck keys
+> - [ ] 10 sleep/wake cycles, recovers every time
+
 ## Blocked
 ## Next session (Windows|macOS)
-Either: every coding task of v0.4 is done. Check the Mac work on Windows (`cargo test --all`), then help Fahim with the gate above and record its results here.
+Either: every coding task of v0.4 is done; the Mac work also passes all tests on Windows. Help Fahim with the gate above and record its results here.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
