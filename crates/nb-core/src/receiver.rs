@@ -28,6 +28,9 @@ const PUSH_TO_LEAVE: i32 = 10;
 /// After this many movements without an `Enter`, this machine must have been restarted while it
 /// was controlled. A few can simply have overtaken the `Enter`.
 const STRAY_LIMIT: u32 = 20;
+/// How often the screens are looked at again while this machine is controlled. A closed lid
+/// takes the built-in display away, and another display may take its place.
+const SCREEN_CHECK: Duration = Duration::from_secs(1);
 
 pub struct Receiver<I, S> {
     injector: I,
@@ -45,6 +48,10 @@ pub struct Receiver<I, S> {
     last_heard: Option<Instant>,
     session: Session,
     inject_failed: bool,
+    /// When the screens were last looked at while controlled.
+    screens_checked: Option<Instant>,
+    /// Control was refused because no screen is on; logged once until a screen is back.
+    no_screen: bool,
 }
 
 impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
@@ -64,6 +71,8 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             last_heard: None,
             session: Session::new("incoming", Instant::now()),
             inject_failed: false,
+            screens_checked: None,
+            no_screen: false,
         }
     }
 
@@ -121,16 +130,23 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             }
             Msg::Enter { y, seq, .. } => {
                 self.release_all("control entered");
-                self.session.activate(now, "the peer took control");
                 self.strays = None;
-                let edge = Edge::of(&self.screens.displays(), self.side);
-                self.set_control(edge.map(|e| (seq, e)));
-                match self.control {
-                    Some((_, edge)) => {
+                match Edge::of(&self.screens.displays(), self.side) {
+                    Some(edge) => {
+                        self.screen_found();
+                        self.session.activate(now, "the peer took control");
+                        self.set_control(Some((seq, edge)));
+                        self.screens_checked = Some(now);
                         let (x, y) = edge.point(y, ENTER_INSET);
                         self.injector.mouse_move_abs(x, y)
                     }
-                    None => Ok(()),
+                    // Asleep with the lid closed, or all displays off: there is no edge to come
+                    // back by, so the peer would be stuck here. It keeps control.
+                    None => {
+                        self.refuse_control("no screen is on");
+                        reply = Some(Msg::Leave { seq: 0 });
+                        Ok(())
+                    }
                 }
             }
             Msg::Leave { .. } => {
@@ -185,6 +201,52 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         tracing::info!("handing control back: this machine's own input asked for it");
         let y = self.injector.cursor_pos().map_or(0, |(_, y)| y);
         Some(leave_by(edge, y, seq))
+    }
+
+    /// Call regularly. While controlled, looks at the screens at most every `SCREEN_CHECK`:
+    /// follows a changed edge, and returns the `Leave` that hands control back once no screen
+    /// is left. Not on every message, because listing displays allocates.
+    pub fn check_screens(&mut self, now: Instant) -> Option<Msg> {
+        let (seq, edge) = self.control?;
+        if self
+            .screens_checked
+            .is_some_and(|t| now.duration_since(t) < SCREEN_CHECK)
+        {
+            return None;
+        }
+        self.screens_checked = Some(now);
+        match Edge::of(&self.screens.displays(), self.side) {
+            Some(new) if new == edge => None,
+            Some(new) => {
+                tracing::info!("the screens changed; leaving by the new edge");
+                self.control = Some((seq, new));
+                self.push = 0;
+                None
+            }
+            None => {
+                self.set_control(None);
+                self.release_all("no screen is on");
+                self.session.deactivate(now, "no screen is on");
+                self.refuse_control("the last screen went off");
+                Some(Msg::Leave { seq: 0 })
+            }
+        }
+    }
+
+    fn refuse_control(&mut self, why: &str) {
+        if !self.no_screen {
+            tracing::warn!(
+                why,
+                "giving control back to the peer: no screen to show the cursor on"
+            );
+        }
+        self.no_screen = true;
+    }
+
+    fn screen_found(&mut self) {
+        if std::mem::take(&mut self.no_screen) {
+            tracing::info!("a screen is on again; the peer may take control");
+        }
     }
 
     /// The peer moves the cursor of a machine that it never entered. `Leave` with `seq` 0
@@ -281,6 +343,9 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
         if let (Some(to), Some(msg)) = (peer, receiver.hand_back()) {
             let _ = net.reply(to, &msg);
         }
+        if let (Some(to), Some(msg)) = (peer, receiver.check_screens(Instant::now())) {
+            let _ = net.reply(to, &msg);
+        }
         if suspends.changed(&link.suspends) {
             receiver.peer_gone(Instant::now(), "this computer goes to sleep");
         }
@@ -332,11 +397,11 @@ mod tests {
         }
     }
 
-    struct Screens;
+    struct Screens(Vec<Display>);
 
     impl ScreenInfo for Screens {
         fn displays(&self) -> Vec<Display> {
-            vec![display(0, 0, 1440, 900)]
+            self.0.clone()
         }
         fn cursor_pos(&self) -> (i32, i32) {
             (0, 0)
@@ -345,7 +410,8 @@ mod tests {
 
     fn receiver() -> Receiver<Recorder, Screens> {
         let (held, remap) = (Held::default(), Remap::default());
-        Receiver::new(Recorder::default(), Screens, held, Side::Right, remap)
+        let screens = Screens(vec![display(0, 0, 1440, 900)]);
+        Receiver::new(Recorder::default(), screens, held, Side::Right, remap)
     }
 
     fn press(btn: Button) -> Msg {
@@ -460,6 +526,67 @@ mod tests {
         for _ in 0..=STRAY_LIMIT {
             assert_eq!(r.handle(&motion, false, now), None);
         }
+    }
+
+    #[test]
+    fn without_a_screen_control_is_refused() {
+        let (mut r, now) = (receiver(), Instant::now());
+        r.screens.0.clear();
+        let (x, y, mods, seq) = (NORM_MAX, 0, 0, 3);
+        let enter = Msg::Enter { x, y, mods, seq };
+        assert_eq!(r.handle(&enter, false, now), Some(Msg::Leave { seq: 0 }));
+        assert!(!r.link().controlled.load(Ordering::SeqCst));
+        assert!(r.injector.0.is_empty(), "the cursor is not moved");
+        // Once the lid is open again, the next visit works.
+        r.screens.0.push(display(0, 0, 1440, 900));
+        assert_eq!(r.handle(&enter, false, now), None);
+        assert!(r.link().controlled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_closed_lid_hands_control_back_and_a_new_edge_is_followed() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let (x, y, mods, seq) = (NORM_MAX, 0, 0, 5);
+        r.handle(&Msg::Enter { x, y, mods, seq }, false, now);
+        r.handle(&press(Button::Left), false, now);
+        // An external display to the right takes the edge.
+        r.screens.0.push(display(1440, 0, 1920, 1080));
+        let first = r.control.map(|c| c.1);
+        assert_eq!(r.check_screens(now), None);
+        assert_eq!(r.control.map(|c| c.1), first, "not looked at again yet");
+        let later = now + SCREEN_CHECK;
+        assert_eq!(r.check_screens(later), None);
+        assert_eq!(
+            r.control.map(|c| c.1),
+            Edge::of(&r.screens.0, Side::Right),
+            "the new edge"
+        );
+        r.injector.1 = Some((3359, 500));
+        r.handle(
+            &Msg::Button {
+                btn: Button::Left,
+                down: false,
+            },
+            false,
+            later,
+        );
+        let push = Msg::Motion {
+            seq: 1,
+            dx: 20,
+            dy: 0,
+        };
+        assert!(matches!(
+            r.handle(&push, false, later),
+            Some(Msg::Enter { .. })
+        ));
+        // The lid closes and no display is left.
+        r.screens.0.clear();
+        r.handle(&press(Button::Left), false, later);
+        let gone = later + SCREEN_CHECK;
+        assert_eq!(r.check_screens(gone), Some(Msg::Leave { seq: 0 }));
+        assert!(!r.link().controlled.load(Ordering::SeqCst));
+        assert_eq!(r.injector.0.last(), Some(&Did::Button(Button::Left, false)));
+        assert_eq!(r.check_screens(gone + SCREEN_CHECK), None, "said once");
     }
 
     #[test]
