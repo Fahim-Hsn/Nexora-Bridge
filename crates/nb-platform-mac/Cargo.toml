@@ -14,4 +14,5 @@ core-foundation.workspace = true
 core-foundation-sys.workspace = true
 core-graphics.workspace = true
 foreign-types.workspace = true
+objc2.workspace = true
 tracing.workspace = true

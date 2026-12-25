@@ -48,7 +48,7 @@ Current branch: feat/v0.5-clipboard
 ## v0.5 tasks
 - [x] [any] Text sync on a separate stream, CRLF↔LF, echo-loop guard, 50 MB limit (`clipboard_mb`) — `nb-net/src/clip.rs`, `nb-core/src/clipboard.rs`; sent when control moves, without `ClipOffer`/`ClipRequest` (DECISIONS 2026-12-25); end-to-end test both ways with fake clipboards
 - [x] [win] Win32 clipboard, skips concealed items — `nb-platform-win/src/clipboard.rs`; tested with real calls (Bangla, emoji, line ends, three kinds of secret marks) on a clipboard of its own
-- [ ] [mac] NSPasteboard behind the `Clipboard` trait (`platform::clipboard()` in `nb-core/src/platform.rs`): `changeCount`, `public.utf8-plain-text`, skip `org.nspasteboard.ConcealedType` and `org.nspasteboard.TransientType`; test on a pasteboard with a unique name, not the user's
+- [x] [mac] NSPasteboard behind the `Clipboard` trait — `nb-platform-mac/src/clipboard.rs` (`MacClipboard`, wired in `platform::clipboard()`): `changeCount`, `public.utf8-plain-text`, items with `org.nspasteboard.ConcealedType` or `TransientType` are left alone. Tests on a pasteboard of its own (not the user's): Bangla text with a newline and a NUL round-trips, the change count moves, a concealed item reads as `None`
 - [ ] 🧑 Bangla + English text copy-paste both ways
 
 ## Waiting for Fahim
