@@ -48,7 +48,14 @@ Current branch: feat/v0.4-reliability
 ## Waiting for Fahim
 The v0.4 gate, with both daemons built from `feat/v0.4-reliability` and started with `--link` (no IP):
 
-Soak started 2026-12-25 12:30 UTC: the Mac runs a626e2e with `--link`, both directions connected (rtt 2.6 ms), and Fahim confirmed mouse and keyboard work both ways. Earlier drops at 11:50–11:54 UTC were the old v0.3 build on the Mac going through idle sleep and a restart.
+Fahim chose the short gate: step 2 only, the 24 h soak is dropped. The first sleep test (12:47 UTC, a626e2e) found that a Mac with its lid closed took control and kept it; fixed in 2501712. Both computers run 2501712 since 13:13:18 UTC, and the count started again there.
+
+| # | Computer | Asleep (UTC) | Awake (UTC) | Back (UTC) | Result |
+|---|---|---|---|---|---|
+| 1 | Mac, lid | 13:14:36 (clamshell sleep 13:14:41) | 13:14:48 | 13:14:49.7 | Control went back to the PC when the lid closed; crosses refused while closed ("no screen"); both ways after opening |
+| 2 | PC | 13:16:50 (S3) | 13:17:15.7 | 13:17:19.3 | Control back to the Mac 155 ms after suspend; connected 3.6 s after wake. One SendInput "Access is denied" at suspend, harmless |
+
+Follow-up after the gate: `inject_failed` in `receiver.rs` is set once and never cleared, so after the SendInput error at suspend no later injection error is logged. Reset it on each `Enter` (still ERROR, once per visit), with a unit test.
 
 1. 24 h soak: leave both running for a day and use them as usual. Afterwards, send the log folders (`logs` next to `config.toml`: `~/Library/Application Support/NexoraBridge/logs` on the Mac, `%APPDATA%\NexoraBridge\logs` on Windows). Watch for stuck keys, a cursor that stays hidden, or a switch that does not work.
 2. 10 sleep/wake cycles, about 5 on each computer: put it to sleep (Mac: Apple menu > Sleep; Windows: Start > Power > Sleep), wait at least a minute, wake it, and check that the mouse crosses over again within a few seconds without restarting anything. Note the time of each cycle.
