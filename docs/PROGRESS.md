@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.4
-Current branch: feat/v0.4-reliability
+Current milestone: v0.5
+Current branch: feat/v0.5-clipboard
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -43,39 +43,20 @@ Current branch: feat/v0.4-reliability
 - [x] [win] Suspend/resume handling, hook watchdog — `power.rs` (registration and callback tested, not yet a real sleep: that is part of the gate); watchdog in `capture.rs`, tested with the real hooks (removed on purpose, back in 2 s)
 - [x] [any] `tracing` logs, daily rotation (7 days / 20 MB), 5000-event ring buffer; keystrokes never logged — `nb-core/src/logs.rs`, folder `logs` next to `config.toml`; crash report checked with a daemon that stops with an error, not with a real panic
 - [x] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s — `nb-core/tests/chaos.rs`, 5 % loss, up to 25 ms delay, outages of 0.3, 2.5 and 4 s; 20 of 20 repeated runs pass on Windows
-- [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time — running since 2026-12-25 12:30:24 UTC, v0.4 on both computers (PC 192.168.0.100, Mac 192.168.0.8), so it ends 2026-12-26 12:30 UTC at the earliest. Barrier still runs on the PC. Before that, with v0.3 on the Mac, the PC recovered from three short Mac sleeps (11:50 to 11:54 UTC)
+- [x] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time — Fahim chose the short gate: the soak was dropped, 10 of 10 sleep/wake cycles passed on 2026-12-25 (Mac 5 including the lid, PC 5), both on 2501712 with `--link`. The table with every cycle is in the history of this file (commit 86ce740)
 
-## v0.5 tasks (branch `feat/v0.5-clipboard`)
+## v0.5 tasks
 - [x] [any] Text sync on a separate stream, CRLF↔LF, echo-loop guard, 50 MB limit (`clipboard_mb`) — `nb-net/src/clip.rs`, `nb-core/src/clipboard.rs`; sent when control moves, without `ClipOffer`/`ClipRequest` (DECISIONS 2026-12-25); end-to-end test both ways with fake clipboards
 - [x] [win] Win32 clipboard, skips concealed items — `nb-platform-win/src/clipboard.rs`; tested with real calls (Bangla, emoji, line ends, three kinds of secret marks) on a clipboard of its own
 - [ ] [mac] NSPasteboard behind the `Clipboard` trait (`platform::clipboard()` in `nb-core/src/platform.rs`): `changeCount`, `public.utf8-plain-text`, skip `org.nspasteboard.ConcealedType` and `org.nspasteboard.TransientType`; test on a pasteboard with a unique name, not the user's
 - [ ] 🧑 Bangla + English text copy-paste both ways
 
 ## Waiting for Fahim
-The v0.4 gate, with both daemons built from `feat/v0.4-reliability` and started with `--link` (no IP):
-1. 24 h soak: leave both running for a day and use them as usual. Afterwards, send the log folders (`logs` next to `config.toml`: `~/Library/Application Support/NexoraBridge/logs` on the Mac, `%APPDATA%\NexoraBridge\logs` on Windows). Watch for stuck keys, a cursor that stays hidden, or a switch that does not work.
-2. 10 sleep/wake cycles, about 5 on each computer: put it to sleep (Mac: Apple menu > Sleep; Windows: Start > Power > Sleep), wait at least a minute, wake it, and check that the mouse crosses over again within a few seconds without restarting anything. Note the time of each cycle.
-3. Once on the Mac (optional): remove the terminal's Accessibility permission while the Mac controls Windows. Control should come back to the Mac within 10 s, with the cursor visible. Allow it again afterwards and restart the daemon.
-
-Pull request, to open at https://github.com/Fahim-Hsn/Nexora-Bridge/compare/main...feat/v0.4-reliability (`gh` is not installed on the PC); merge it after the gate:
-
-> **v0.4: reliability**
->
-> - Session state machine; every change is logged with its reason
-> - Reconnect backoff 0.5/1/2/5 s, cut short by a new address, a connection from the peer or wake-up
-> - Sleep and wake-up on Windows and macOS: control returns before sleep, the connection is made anew after it
-> - Windows: a watchdog puts lost input hooks back. macOS: the event tap is enabled again, and a lost Accessibility permission gives control back
-> - Log files (7 days, 20 MB) and crash reports with the last 5000 events; keys are never logged
-> - Chaos test: loss, delay and outages up to 4 s leave no stuck keys, and the connection is back within 3 s
->
-> Tests: fmt, clippy and all tests pass on Windows, macOS and Ubuntu (CI). Loopback on Windows: p99 0.33 ms, 13.4 MB.
->
-> - [ ] 24 h soak without stuck keys
-> - [ ] 10 sleep/wake cycles, recovers every time
+Nothing yet; the v0.5 gate comes when the macOS clipboard is done.
 
 ## Blocked
 ## Next session (Windows|macOS)
-Either: every coding task of v0.4 is done; the Mac work also passes all tests on Windows. Help Fahim with the gate above and record its results here.
+macOS: the `[mac]` clipboard task above. v0.4 is merged (PR #4, follow-ups in PR #5) and `main` is merged into this branch.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
