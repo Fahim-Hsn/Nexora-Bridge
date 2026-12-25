@@ -35,6 +35,8 @@ pub struct Link {
     /// Count how often this computer went to sleep and woke up.
     pub suspends: AtomicU32,
     pub resumes: AtomicU32,
+    /// Counts how often the OS took away the permission to capture and inject.
+    pub permission_lost: AtomicU32,
 }
 
 impl Link {

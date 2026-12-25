@@ -38,6 +38,7 @@ pub fn run(
     let mut dialed = Seen::new(&link.peer_dialed);
     let mut suspends = Seen::new(&link.suspends);
     let mut resumes = Seen::new(&link.resumes);
+    let mut permission_lost = Seen::new(&link.permission_lost);
 
     let result = loop {
         let now = Instant::now();
@@ -60,6 +61,11 @@ pub fn run(
         // The pings wake this loop at least every 500 ms, soon enough for both.
         if suspends.changed(&link.suspends) {
             router.return_home(ReturnReason::Suspend, &mut |a| {
+                perform(a, net, capture, link)
+            });
+        }
+        if permission_lost.changed(&link.permission_lost) {
+            router.return_home(ReturnReason::PermissionLost, &mut |a| {
                 perform(a, net, capture, link)
             });
         }
