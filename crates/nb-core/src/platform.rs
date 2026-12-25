@@ -84,7 +84,12 @@ pub fn clipboard() -> Result<Box<dyn Clipboard>> {
     Ok(Box::new(nb_platform_win::WinClipboard::new()))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn clipboard() -> Result<Box<dyn Clipboard>> {
+    Ok(Box::new(nb_platform_mac::MacClipboard::new()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn clipboard() -> Result<Box<dyn Clipboard>> {
     Err(nb_platform::PlatformError::Unsupported)
 }
