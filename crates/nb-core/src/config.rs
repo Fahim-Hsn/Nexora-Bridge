@@ -4,6 +4,8 @@
 //! port = 47200
 //! # Each of these returns control to this machine.
 //! return_hotkeys = ["Ctrl+Alt+Home", "Ctrl+Alt+Esc"]
+//! # Largest text that the clipboard takes along, in MB. 0 turns the sync off.
+//! clipboard_mb = 50
 //!
 //! # Key pressed on the other machine = key it becomes here. This section replaces the
 //! # default, which swaps Ctrl with Win/Cmd. An empty section turns remapping off.
@@ -27,6 +29,8 @@ pub struct Config {
     /// Never empty: this is the way out when something goes wrong.
     pub return_hotkeys: Vec<Hotkey>,
     pub remap: Remap,
+    /// In bytes; 0 turns the clipboard sync off.
+    pub clipboard_limit: usize,
 }
 
 impl Default for Config {
@@ -39,9 +43,12 @@ impl Default for Config {
             port: nb_net::DEFAULT_PORT,
             return_hotkeys: vec![ctrl_alt(0x4A), ctrl_alt(0x29)],
             remap: Remap::default(),
+            clipboard_limit: 50 * MB,
         }
     }
 }
+
+const MB: usize = 1024 * 1024;
 
 /// The file as written, before names are looked up.
 #[derive(Deserialize)]
@@ -49,6 +56,7 @@ impl Default for Config {
 struct File {
     port: Option<u16>,
     return_hotkeys: Option<Vec<String>>,
+    clipboard_mb: Option<u16>,
     remap: Option<BTreeMap<String, String>>,
 }
 
@@ -72,6 +80,10 @@ impl Config {
         if let Some(port) = file.port {
             anyhow::ensure!(port != 0, "port must not be 0");
             config.port = port;
+        }
+        if let Some(mb) = file.clipboard_mb {
+            anyhow::ensure!(mb <= 1024, "clipboard_mb must not be more than 1024");
+            config.clipboard_limit = usize::from(mb) * MB;
         }
         if let Some(hotkeys) = file.return_hotkeys {
             anyhow::ensure!(!hotkeys.is_empty(), "return_hotkeys must not be empty");
@@ -278,6 +290,7 @@ mod tests {
         let text = r#"
             port = 47200
             return_hotkeys = ["Ctrl+Alt+Home", "ctrl + alt + esc"]
+            clipboard_mb = 50
             [remap]
             LeftCtrl = "LeftCmd"
             LeftWin = "LeftCtrl"
@@ -285,6 +298,14 @@ mod tests {
             RightCmd = "RightCtrl"
         "#;
         assert_eq!(Config::parse(text).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn the_clipboard_can_be_limited_and_turned_off() {
+        let limit = |text| Config::parse(text).unwrap().clipboard_limit;
+        assert_eq!(limit("clipboard_mb = 2"), 2 * 1024 * 1024);
+        assert_eq!(limit("clipboard_mb = 0"), 0);
+        assert!(error("clipboard_mb = 5000").contains("clipboard_mb"));
     }
 
     #[test]

@@ -32,6 +32,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::Notify;
 
+use crate::clip::{self, ClipLink, Clips};
 use crate::identity::{Identity, CERT_NAME};
 use crate::trust::{PeerKey, Trust, Verifier};
 
@@ -309,6 +310,7 @@ pub struct QuicSender {
     connected: Arc<AtomicBool>,
     remote: Arc<Mutex<Option<SocketAddr>>>,
     hurry: Arc<Hurry>,
+    clips: Option<ClipLink>,
     replies: Option<Receiver<Msg>>,
     // Last, so the thread stops before the channels go.
     _net: NetThread,
@@ -347,6 +349,7 @@ impl QuicSender {
         let hurry = Arc::new(Hurry::default());
         let (w, c, r) = (wake.clone(), connected.clone(), remote.clone());
         let h = hurry.clone();
+        let (clip_link, clips) = clip::link(connected.clone());
         let (endpoint_tx, endpoint_rx) = bounded(1);
         let net = NetThread::spawn("net-send", move |shutdown| {
             Box::pin(async move {
@@ -371,6 +374,7 @@ impl QuicSender {
                     connected: c,
                     remote: r,
                     hurry: h,
+                    clips,
                 };
                 tokio::select! {
                     () = client.run() => {}
@@ -390,6 +394,7 @@ impl QuicSender {
             connected,
             remote,
             hurry,
+            clips: Some(clip_link),
             replies: Some(replies),
             _net: net,
         })
@@ -417,6 +422,11 @@ impl QuicSender {
     /// known to be dead, for example after sleep.
     pub fn reconnect(&self) {
         self.hurry.reconnect.notify_one();
+    }
+
+    /// The clipboard of this connection. Only one handle exists.
+    pub fn clipboard(&mut self) -> Option<ClipLink> {
+        self.clips.take()
     }
 
     /// The address of the current connection.
@@ -478,6 +488,7 @@ struct Client {
     connected: Arc<AtomicBool>,
     remote: Arc<Mutex<Option<SocketAddr>>>,
     hurry: Arc<Hurry>,
+    clips: Clips,
 }
 
 impl Client {
@@ -632,6 +643,7 @@ impl Client {
             r = writer => r,
             r = streamed => r,
             r = datagrams => r,
+            r = self.clips.run(&conn) => r,
         };
         conn.close(0u32.into(), b"");
         result
@@ -676,6 +688,7 @@ pub struct QuicReceiver {
     timeout: Duration,
     outbox: Outbox,
     local: SocketAddr,
+    clips: Option<ClipLink>,
     net: NetThread,
 }
 
@@ -703,6 +716,8 @@ impl QuicReceiver {
         let (queue, out) = bounded(QUEUE);
         let wake = Arc::new(Notify::new());
         let w = wake.clone();
+        let connected = Arc::new(AtomicBool::new(false));
+        let (clip_link, clips) = clip::link(connected.clone());
         let (bound_tx, bound) = bounded(1);
         let net = NetThread::spawn("net-recv", move |shutdown| {
             Box::pin(async move {
@@ -719,6 +734,8 @@ impl QuicReceiver {
                     incoming: incoming_tx,
                     current: Arc::default(),
                     sessions: AtomicU64::new(0),
+                    connected,
+                    clips,
                 };
                 tokio::select! {
                     () = server.run(&endpoint, out, w) => {}
@@ -737,8 +754,14 @@ impl QuicReceiver {
             timeout,
             outbox: Outbox { queue, wake },
             local,
+            clips: Some(clip_link),
             net,
         })
+    }
+
+    /// The clipboard of whatever connection there is. Only one handle exists.
+    pub fn clipboard(&mut self) -> Option<ClipLink> {
+        self.clips.take()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -770,6 +793,9 @@ struct Server {
     incoming: Sender<Incoming>,
     current: Current,
     sessions: AtomicU64,
+    /// Is there a `current`?
+    connected: Arc<AtomicBool>,
+    clips: Clips,
 }
 
 impl Server {
@@ -791,10 +817,16 @@ impl Server {
                     attempt.ignore();
                     continue;
                 }
-                let id = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
-                let incoming = self.incoming.clone();
-                let current = self.current.clone();
-                connections.spawn(serve_connection(attempt, id, incoming, current));
+                connections.spawn(serve_connection(
+                    attempt,
+                    Served {
+                        id: self.sessions.fetch_add(1, Ordering::SeqCst) + 1,
+                        incoming: self.incoming.clone(),
+                        current: self.current.clone(),
+                        connected: self.connected.clone(),
+                        clips: self.clips.clone(),
+                    },
+                ));
                 // Forget the tasks that ended.
                 while connections.try_join_next().is_some() {}
             }
@@ -820,12 +852,23 @@ impl Server {
     }
 }
 
-async fn serve_connection(
-    attempt: quinn::Incoming,
+/// What the task of one connection needs.
+struct Served {
     id: u64,
     incoming: Sender<Incoming>,
     current: Current,
-) {
+    connected: Arc<AtomicBool>,
+    clips: Clips,
+}
+
+async fn serve_connection(attempt: quinn::Incoming, served: Served) {
+    let Served {
+        id,
+        incoming,
+        current,
+        connected,
+        clips,
+    } = served;
     let from = attempt.remote_address();
     let conn = match attempt.await {
         Ok(conn) => conn,
@@ -853,6 +896,7 @@ async fn serve_connection(
     if let Some((_, old, _)) = old {
         old.close(0u32.into(), b"replaced");
     }
+    connected.store(true, Ordering::SeqCst);
     let new_session = AtomicBool::new(true);
     let deliver = |msg: Msg| {
         let new_session = new_session.swap(false, Ordering::SeqCst);
@@ -880,13 +924,15 @@ async fn serve_connection(
     tokio::select! {
         () = streamed => {}
         () = datagrams => {}
+        _ = clips.run(&conn) => {}
     }
     conn.close(0u32.into(), b"");
     if let Ok(mut c) = current.lock() {
         if c.as_ref().is_some_and(|(cur, _, _)| *cur == id) {
             *c = None;
+            connected.store(false, Ordering::SeqCst);
         }
-    }
+    };
 }
 
 #[cfg(test)]
@@ -957,6 +1003,45 @@ mod tests {
         assert_eq!(replies.recv(), Some(Msg::Pong { t: 5 }));
         rx.reply(from, &Msg::Leave { seq: 0 }).unwrap();
         assert_eq!(replies.recv(), Some(Msg::Leave { seq: 0 }));
+    }
+
+    #[test]
+    fn clipboard_texts_cross_in_both_directions_up_to_the_limit() {
+        use crate::ClipEvent::{Started, Text};
+        let (mut tx, mut rx) = pair();
+        let (a, b) = (tx.clipboard().unwrap(), rx.clipboard().unwrap());
+        let large = "আ".repeat(1_000_000); // 3 MB, more than the flow control window
+        a.accept(large.len());
+        b.accept(large.len());
+        // A content that is too large is refused, and the next one still arrives.
+        assert!(a.send(format!("{large}x")));
+        assert!(a.send(large.clone()));
+        assert!(b.send("back\n".into()));
+        let get = |link: &ClipLink| link.events.recv_timeout(WAIT).unwrap();
+        assert_eq!(get(&b), Started);
+        assert_eq!(get(&b), Started);
+        assert!(get(&b) == Text(large));
+        assert_eq!(get(&a), Started);
+        assert_eq!(get(&a), Text("back\n".into()));
+        // Input still works afterwards.
+        tx.send(&Msg::ReleaseAll).unwrap();
+        assert!(matches!(next(&mut rx), Incoming::Msg { .. }));
+    }
+
+    #[test]
+    fn a_clipboard_that_nobody_accepts_is_no_failure_and_a_lost_one_is() {
+        let (mut tx, mut rx) = pair();
+        let a = tx.clipboard().unwrap();
+        assert!(a.send("ignored".into()));
+        tx.send(&Msg::ReleaseAll).unwrap();
+        next(&mut rx);
+        assert!(a.events.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(rx);
+        let end = Instant::now() + WAIT;
+        while tx.is_connected() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!a.send("nobody there".into()));
     }
 
     #[test]
