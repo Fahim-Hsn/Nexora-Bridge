@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.5
-Current branch: feat/v0.5-clipboard
+Current milestone: v0.6
+Current branch: feat/v0.6-ui
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -51,12 +51,23 @@ Current branch: feat/v0.5-clipboard
 - [x] [mac] NSPasteboard behind the `Clipboard` trait — `nb-platform-mac/src/clipboard.rs` (`MacClipboard`, wired in `platform::clipboard()`): `changeCount`, `public.utf8-plain-text`, items with `org.nspasteboard.ConcealedType` or `TransientType` are left alone. Tests on a pasteboard of its own (not the user's): Bangla text with a newline and a NUL round-trips, the change count moves, a concealed item reads as `None`
 - [x] 🧑 Bangla + English text copy-paste both ways — passed 2026-12-25 with both daemons on d4686e6 (started 22:00:27 PC, 22:00:33 Mac UTC). PC → Mac: 18, 92, 121 and 26 bytes; Mac → PC: 27 and 169 bytes (Bangla). Every log line matches on both sides, the clocks about 0.1 s apart; Fahim checked that each paste was the same text. No WARN, ERROR or reconnect. Lesson: what crosses is what was copied on the screen the cursor was on, whichever keyboard pressed the keys
 
+## v0.6 tasks
+- [x] [any] IPC contract — `docs/IPC.md`: JSON-RPC 2.0, one object per line, named pipe / Unix socket, methods and notifications with exact shapes
+- [ ] [any] IPC server in nb-core (`interprocess`, own thread), test client in `nb-core/tests/ipc.rs`; `status.*`, `peers.list`, `layout.get`, `config.get` first
+- [ ] [any] Daemon side of the UI: peer side from `layout.toml` instead of the fixed `PEER_SIDE`; pairing inside the running daemon (`peers.pair`/`confirm`); `config.set`; `control.switch`/`lock`; `diag.run`/`export`; an `idle` mode that serves IPC before pairing
+- [ ] [any] `crates/nb-ui`: Tauri v2 + Svelte following AGENT_PLAN §2b, tokens first in `src/theme.ts`; pages Bridge, Devices, Layout, Keys, Diagnostics, About; tray with status; fonts bundled; dev-mode fake IPC server
+- [ ] [win] Image clipboard: DIB ↔ PNG, and PNG in the shared clipboard sync
+- [ ] [mac] Image clipboard: TIFF/PNG ↔ PNG
+- [ ] [any] Screenshots of every screen in both themes in `docs/ui/`
+- [ ] 🧑 A new user sets up in 2 minutes without touching config files
+- [ ] 🧑 Fahim approves the look from the `docs/ui/` screenshots
+
 ## Waiting for Fahim
 The v0.5 gate has passed; merge the v0.5 pull request.
 
 ## Blocked
 ## Next session (Windows|macOS)
-Either: v0.6 (UI) after the v0.5 pull request is merged. Open point from v0.5: a copy made a few tens of ms before crossing may only cross on the next switch; not seen in the gate.
+v0.6 on `feat/v0.6-ui`. Windows: the IPC server and the daemon side, then the Windows image clipboard. macOS: `nb-ui` (the PC's MSYS2 windows-gnu toolchain is a poor fit for Tauri; CI builds it with MSVC), the macOS image clipboard and the screenshots.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
