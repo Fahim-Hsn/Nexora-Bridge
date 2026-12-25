@@ -1,0 +1,189 @@
+# IPC between the UI and the daemon
+
+The UI (`nb-ui`) and the daemon (`nexora-bridge-daemon`) are separate processes. The daemon works without the UI; the UI only shows its state and changes its settings. This file is the contract between the two. ARCHITECTURE.md, "IPC, UI and config", gives the overview.
+
+`ipc_version` is **1**. A change that breaks a UI built against this file raises it.
+
+## Transport
+
+| OS | Endpoint |
+|---|---|
+| Windows | named pipe `\\.\pipe\nexora-bridge` |
+| macOS | Unix socket `~/Library/Application Support/NexoraBridge/nb.sock` |
+
+- Only the user who runs the daemon can connect: the pipe gets a security descriptor for the current user, and the socket file has mode `0600`.
+- Framing: one JSON object per line, UTF-8, ending in `\n`. No line is longer than 1 MiB. A longer line or one that is not JSON closes the connection.
+- Messages follow JSON-RPC 2.0: a request has `jsonrpc`, `id`, `method` and optionally `params`; the answer has the same `id` and either `result` or `error`. Notifications from the daemon have `method` and `params` and no `id`.
+- Several UIs may be connected at once; each gets its own notifications.
+- The daemon serves IPC on a thread of its own. Nothing on the input path waits for it.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"status.get"}
+{"jsonrpc":"2.0","id":1,"result":{"ipc_version":1, "...": "..."}}
+```
+
+## Errors
+
+`error` is `{"code": <int>, "message": "<English, for logs>", "data": <optional>}`. The UI shows its own text for each code.
+
+| code | name | meaning |
+|---|---|---|
+| -32700 | parse_error | The line is not JSON (the connection closes after this answer) |
+| -32600 | invalid_request | Not a JSON-RPC request |
+| -32601 | method_not_found | Unknown method |
+| -32602 | invalid_params | Missing or wrong parameters; `data.field` names the first wrong one |
+| 1 | busy | Another pairing or diagnostics run is going on |
+| 2 | not_paired | The method needs a paired computer and there is none |
+| 3 | peer_unreachable | The other computer did not answer |
+| 4 | timed_out | Nobody answered in time (pairing: 120 s) |
+| 5 | refused | The other side said no, or the codes did not match |
+| 6 | invalid_config | The new settings are wrong; `data.field` and `message` say why. Nothing was written |
+| 7 | io | A file could not be read or written; `message` has the OS error |
+| 8 | unsupported | Not on this OS or not in this build |
+
+## Common types
+
+- `device`: `{"id": "<32 hex>", "name": "<host name>", "os": "windows" | "macos"}`
+- `state` of one direction: `"paired"` (the peer is known but not there), `"connected"`, `"active"` (input crosses right now) or `"reconnecting"`.
+- Directions: `outgoing` is this computer controlling the other one; `incoming` is the other one controlling this one. Without `--link` only one of them exists; the other is `null`.
+- Times are milliseconds (`*_ms`) or microseconds (`*_us`), integers.
+
+## Methods
+
+### status.get
+
+No params. Result:
+
+```json
+{
+  "ipc_version": 1,
+  "version": "0.6.0",
+  "device": {"id": "924859db558bf4c11d2d1b32e244dcd2", "name": "FAHIM", "os": "windows"},
+  "mode": "link",
+  "peer": {
+    "id": "b6aef90cc75c68ebe94bc25d326b7906",
+    "name": "Fahims-MacBook",
+    "os": "macos",
+    "addr": "192.168.0.8",
+    "found": true
+  },
+  "outgoing": {"state": "active", "since_ms": 1532, "rtt_us": 2400},
+  "incoming": {"state": "connected", "since_ms": 60211, "rtt_us": null},
+  "controlled": false,
+  "clipboard": {"enabled": true, "limit_mb": 50},
+  "input": {"capture": true, "last_event_ms": 12, "permission": "granted"}
+}
+```
+
+- `mode`: `"link"`, `"peer"` (control the other computer only), `"listen"` (be controlled only) or `"idle"` (not paired yet; the daemon still serves IPC so the UI can pair).
+- `peer`: `null` when not paired. `found`: seen on the LAN through mDNS right now. `addr`: the address in use or last known, or `null`.
+- `since_ms`: time in the current state. `rtt_us`: last round trip, only where this side pings (`outgoing`), else `null`.
+- `controlled`: the other computer controls this one right now.
+- `input.permission`: `"granted"`, `"missing"` (macOS without Accessibility or Input Monitoring) or `"n/a"`.
+
+### status.subscribe
+
+No params. Result: `{"subscribed": true}`, then on the same connection:
+
+- `{"method": "status", "params": <same object as status.get>}` once at once, then whenever a field other than `since_ms`, `rtt_us` or `last_event_ms` changes.
+- `{"method": "rtt", "params": {"t_ms": <ms since the daemon started>, "rtt_us": 2400}}` for each heartbeat answer of the outgoing direction, at most one every 500 ms. The UI keeps the last 60 s for the heartbeat strip and computes p50/p99 itself.
+- `{"method": "activity", "params": {"dir": "outgoing" | "incoming", "events_per_s": 140}}` once a second while a direction is `active`, for the speed of the particles. Only counts; never which keys.
+
+`status.unsubscribe` stops all three. Closing the connection does too.
+
+### peers.list
+
+No params. Result: `{"peers": [{"id", "name", "os", "addr", "found"}]}`: the paired computers from `peers.toml`.
+
+### peers.discover
+
+No params. Result: `{"devices": [{"id", "name", "os", "addrs": ["192.168.0.8"], "paired": false}]}`: everything announcing `_nexora-bridge._udp.local` right now, this computer left out.
+
+### peers.pair
+
+Params: `{"addr": "192.168.0.8"}` or `{"id": "<32 hex>"}` (looked up through mDNS). Starts pairing with that computer, which must be pairing too: either its UI called `peers.pair` with this computer, or it runs `--pair`. Result at once: `{"started": true}`. Errors: `busy`, `invalid_params`.
+
+Then, as notifications on this connection:
+
+- `{"method": "pairing", "params": {"stage": "code", "code": "749894", "peer": <device>, "expires_ms": 120000}}`: show the code split 3+3 and ask the user. The answer window is 120 s, as with `--pair`.
+- `{"method": "pairing", "params": {"stage": "done", "peer": <device>}}`: both sides said yes; `peers.toml` has the new computer. The daemon starts using it as with `--link`.
+- `{"method": "pairing", "params": {"stage": "failed", "error": <error object>}}`: `peer_unreachable`, `timed_out` or `refused`.
+
+### peers.confirm
+
+Params: `{"accept": true}` or `{"accept": false}`. Answers the code of the running pairing. Result: `{"ok": true}`. Errors: `invalid_request` without a pairing that waits for an answer.
+
+### peers.cancel
+
+No params. Ends a running pairing; the other side gets `refused`. Result: `{"ok": true}`.
+
+### peers.remove
+
+Params: `{"id": "<32 hex>"}`. Forgets that computer: removes it from `peers.toml` and drops its connections. Result: `{"removed": true}`, or `false` if it was not paired.
+
+### layout.get
+
+No params. Result:
+
+```json
+{
+  "peer_side": "left",
+  "local": [{"x": 0, "y": 0, "w": 2560, "h": 1440, "scale": 1.0, "primary": true}],
+  "peer": [{"x": 0, "y": 0, "w": 1512, "h": 982, "scale": 2.0, "primary": true}]
+}
+```
+
+- `peer_side`: where the other computer is, seen from this one: `"left"` or `"right"`. Top and bottom come with multi-monitor layouts in v1.0.
+- `local`: this computer's displays in its own pixels. `peer`: the other computer's, as it last reported them, or `[]` when it never connected.
+
+### layout.set
+
+Params: `{"peer_side": "left" | "right"}`. Writes `layout.toml` and takes effect at the next switch; the other computer is told and uses the opposite side. Result: `{"ok": true}`. Errors: `invalid_params`, `io`.
+
+### config.get
+
+No params. Result: the settings of `config.toml`, defaults filled in:
+
+```json
+{
+  "port": 47200,
+  "return_hotkeys": ["Ctrl+Alt+Home", "Ctrl+Alt+Esc"],
+  "clipboard_mb": 50,
+  "remap": {"LeftCtrl": "LeftCmd", "LeftCmd": "LeftCtrl", "RightCtrl": "RightCmd", "RightCmd": "RightCtrl"}
+}
+```
+
+Names and rules as in CONFIG.md.
+
+### config.set
+
+Params: the same object; fields that are left out keep their value. Checks everything first, then writes `config.toml`. Result: `{"ok": true, "restart_needed": ["port"]}`: the fields that only take effect after a restart (hot reload of the rest comes in v1.0; until then this lists every field that changed). Errors: `invalid_config`, `io`.
+
+### diag.run
+
+No params. Runs the health checks one after the other. Result at once: `{"started": true}`, then one notification per check:
+
+```json
+{"method": "diag", "params": {"check": "peer_found", "status": "running"}}
+{"method": "diag", "params": {"check": "peer_found", "status": "ok", "detail": "Fahims-MacBook at 192.168.0.8"}}
+{"method": "diag", "params": {"check": "firewall", "status": "fail", "detail": "...", "fix": "open_firewall_settings"}}
+{"method": "diag", "params": {"done": true}}
+```
+
+Checks, in this order: `peer_found`, `connection` (detail has rtt p50/p95/p99), `packet_loss`, `input_capture` (time since the last event), `permissions` (macOS), `firewall` (Windows). `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `restart_daemon`. Errors: `busy`.
+
+### diag.export
+
+Params: `{"path": "<folder>"}`. Writes `nexora-bridge-diag-<date>.zip` there: the logs, the crash reports, `config.toml`, `layout.toml`, the device IDs from `peers.toml` (no keys) and the last `diag.run`. Result: `{"file": "<full path>"}`. Errors: `io`.
+
+### control.switch
+
+Params: `{"to": "peer"}` or `{"to": "local"}`. Moves control as if the cursor had crossed the edge, or as a return hotkey does. Result: `{"ok": true}`. Errors: `not_paired`, `peer_unreachable`.
+
+### control.lock
+
+Params: `{"locked": true}` or `{"locked": false}`. While locked, the cursor does not cross the edge; the return hotkeys still work. Result: `{"ok": true}`.
+
+## Testing
+
+`nb-core/tests/ipc.rs` drives the daemon side with a test client. `nb-ui` has a fake server for its dev mode, built from this file and left out of release builds.
