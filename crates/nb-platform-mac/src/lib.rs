@@ -3,6 +3,7 @@
 
 mod capture;
 mod clicks;
+mod clipboard;
 mod cursor;
 mod injector;
 mod keyboard;
@@ -13,6 +14,7 @@ mod scroll;
 mod secrets;
 
 pub use capture::MacCapture;
+pub use clipboard::MacClipboard;
 pub use injector::MacInjector;
 pub use power::MacPowerWatch;
 pub use screens::MacScreens;

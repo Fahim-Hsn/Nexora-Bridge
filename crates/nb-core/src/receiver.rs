@@ -10,6 +10,7 @@ use nb_net::{Incoming, QuicReceiver};
 use nb_platform::{InputInjector, ScreenInfo};
 use nb_protocol::Msg;
 
+use crate::clipboard::Leaving;
 use crate::config::Remap;
 use crate::held::{Held, KEY_LIMIT};
 use crate::layout::{Edge, Side};
@@ -154,6 +155,9 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 }
             }
             Msg::Leave { .. } => {
+                if self.session.is_active() {
+                    self.link.leaving(Leaving::BackToPeer);
+                }
                 self.set_control(None);
                 self.release_all("control left");
                 self.session.deactivate(now, "the peer took its input back");

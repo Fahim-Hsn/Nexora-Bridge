@@ -28,6 +28,8 @@ tracing = "0.1"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 foreign-types = "0.5"
+# The macOS pasteboard is only reachable through Objective-C; the core crate alone, no AppKit bindings.
+objc2 = "0.6"
 core-graphics = { version = "0.25", features = ["highsierra"] }
 windows-sys = "0.61"
 ctrlc = { version = "3", features = ["termination"] }
