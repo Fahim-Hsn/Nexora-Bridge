@@ -120,6 +120,26 @@ pub trait ScreenInfo {
     fn cursor_pos(&self) -> (i32, i32);
 }
 
+/// The clipboard. Text uses LF line ends on this side of the trait.
+pub trait Clipboard: Send {
+    /// Changes whenever the content does, also after our own writes. Cheap.
+    fn change_count(&self) -> u64;
+    /// `None` if there is no text, or if the program that copied it asks for it to be left
+    /// alone, as password managers do.
+    fn read_text(&mut self) -> Result<Option<String>>;
+    fn write_text(&mut self, text: &str) -> Result<()>;
+}
+
+/// Windows line ends to LF.
+pub fn to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// LF to Windows line ends. Those that are already there stay.
+pub fn to_crlf(text: &str) -> String {
+    to_lf(text).replace('\n', "\r\n")
+}
+
 /// Keeps small secrets, such as the device's private key, where only this user can read them.
 pub trait SecretStore: Send {
     /// `None` if nothing is stored under `name`.
@@ -142,6 +162,14 @@ pub fn is_secret_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_ends_survive_the_round_trip() {
+        assert_eq!(to_lf("a\r\nআমি\r\n\r\nb"), "a\nআমি\n\nb");
+        assert_eq!(to_crlf("a\nআমি\n\nb"), "a\r\nআমি\r\n\r\nb");
+        assert_eq!(to_crlf("a\r\nb\n"), "a\r\nb\r\n");
+        assert_eq!(to_lf(&to_crlf("\n\n")), "\n\n");
+    }
 
     #[test]
     fn secret_names_are_safe_file_names() {

@@ -1,12 +1,14 @@
 //! Networking: QUIC (quinn) between two peers. Later in v0.3: device identity, PIN
 //! pairing and mDNS discovery. See docs/ARCHITECTURE.md.
 
+mod clip;
 mod discovery;
 mod identity;
 mod pairing;
 mod quic;
 mod trust;
 
+pub use clip::{ClipEvent, ClipLink};
 pub use discovery::{Announcement, Discovery, Peer, SERVICE_TYPE};
 pub use identity::{DeviceId, Identity, IdentityError, KEY_NAME};
 pub use pairing::{pair, Code, PairError, Paired};

@@ -1,5 +1,6 @@
 //! The daemon's logic, independent of the OS. See docs/ARCHITECTURE.md, "Core daemon".
 
+pub mod clipboard;
 pub mod config;
 pub mod held;
 pub mod layout;
@@ -12,9 +13,13 @@ pub mod session;
 pub mod target;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use crossbeam_channel::Sender;
 use nb_platform::PowerEvent;
+
+use crate::clipboard::Leaving;
 
 /// How often the sending side pings.
 pub const HEARTBEAT: Duration = Duration::from_millis(500);
@@ -37,9 +42,18 @@ pub struct Link {
     pub resumes: AtomicU32,
     /// Counts how often the OS took away the permission to capture and inject.
     pub permission_lost: AtomicU32,
+    /// Set when the clipboard is synced.
+    pub clipboard: OnceLock<Sender<Leaving>>,
 }
 
 impl Link {
+    /// Control leaves this computer, and its clipboard goes along. Never waits.
+    pub(crate) fn leaving(&self, way: Leaving) {
+        if let Some(clipboard) = self.clipboard.get() {
+            let _ = clipboard.try_send(way);
+        }
+    }
+
     /// For the platform's power notifications. Only counts, so it never blocks.
     pub fn power(&self, event: PowerEvent) {
         let count = match event {

@@ -18,8 +18,8 @@ use nb_core::peers::{Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::target::Target;
-use nb_core::{logs, sender, Link};
-use nb_net::{Allow, Announcement, Discovery, Identity, QuicReceiver, QuicSender, Trust};
+use nb_core::{clipboard, logs, sender, Link};
+use nb_net::{Allow, Announcement, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{InputInjector, ScreenInfo};
 
 fn main() -> anyhow::Result<()> {
@@ -76,6 +76,10 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             let (mut net, mut receiver) = listen(&identity, trust, allow, &config, dry_run)?;
             let _power = watch_power(receiver.link());
             watch_permission(receiver.link());
+            // On loopback anyone on this computer could connect; tools need no clipboard.
+            if !dry_run && allow != Allow::Loopback {
+                sync_clipboard(&config, &receiver.link(), None, net.clipboard());
+            }
             serve(&mut net, &mut receiver, &stop)?;
         }
         Mode::Peer(ip) => {
@@ -88,7 +92,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             let link = Arc::new(Link::default());
             let _power = watch_power(link.clone());
             watch_permission(link.clone());
-            control(&identity, &target, discovery, config, &link, &stop)?
+            control(&identity, &target, discovery, config, None, &link, &stop)?
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
@@ -116,6 +120,7 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     let link = receiver.link();
     let _power = watch_power(link.clone());
     watch_permission(link.clone());
+    let clips = net.clipboard();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
             let result = serve(&mut net, &mut receiver, stop);
@@ -123,7 +128,7 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
             stop.store(true, Ordering::Relaxed);
             result
         });
-        let result = control(&identity, &target, discovery, config, &link, stop);
+        let result = control(&identity, &target, discovery, config, clips, &link, stop);
         stop.store(true, Ordering::Relaxed);
         served.join().expect("receiver thread panicked")?;
         result
@@ -177,6 +182,26 @@ fn watch_permission(link: Arc<Link>) {
     }
 }
 
+/// Without it only the keyboard and mouse are shared.
+fn sync_clipboard(
+    config: &Config,
+    link: &Link,
+    outgoing: Option<ClipLink>,
+    incoming: Option<ClipLink>,
+) {
+    let limit = config.clipboard_limit;
+    if limit == 0 {
+        tracing::info!("the clipboard is not synced: turned off in config.toml");
+        return;
+    }
+    let started = platform::clipboard()
+        .map_err(anyhow::Error::from)
+        .and_then(|c| Ok(clipboard::start(c, link, outgoing, incoming, limit)?));
+    if let Err(e) = started {
+        tracing::warn!("the clipboard is not synced: {e}");
+    }
+}
+
 fn listen(
     identity: &Identity,
     trust: Trust,
@@ -216,12 +241,16 @@ fn control(
     target: &Target,
     discovery: Option<Arc<Discovery>>,
     config: Config,
+    incoming: Option<ClipLink>,
     link: &Link,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
     let resolve = target.resolver(discovery, config.port);
     let mut net = QuicSender::connect_with(identity, target.trust.clone(), resolve)?;
+    if target.peer.is_some() {
+        sync_clipboard(&config, link, net.clipboard(), incoming);
+    }
     let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
     let mut router = Router::new(edge, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);

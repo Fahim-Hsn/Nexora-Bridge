@@ -10,6 +10,7 @@ use nb_net::{QuicSender, Replies};
 use nb_platform::{InputCapture, RawEvent};
 use nb_protocol::Msg;
 
+use crate::clipboard::Leaving;
 use crate::layout::NORM_MAX;
 use crate::router::{Action, ReturnReason, Router};
 use crate::session::Session;
@@ -104,7 +105,7 @@ pub fn run(
             perform(a, net, capture, link);
         });
 
-        follow(&mut session, router, now);
+        follow(&mut session, router, link, now);
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
         match events.recv_deadline(wake) {
             Ok(event) => {
@@ -120,22 +121,23 @@ pub fn run(
                 break Err(io::Error::other("input capture stopped"));
             }
         }
-        follow(&mut session, router, Instant::now());
+        follow(&mut session, router, link, Instant::now());
     };
     router.return_home(ReturnReason::Shutdown, &mut |a| {
         perform(a, net, capture, link)
     });
-    follow(&mut session, router, Instant::now());
+    follow(&mut session, router, link, Instant::now());
     result
 }
 
 /// Bring the session in line with what the router decided.
-fn follow(session: &mut Session, router: &Router, now: Instant) {
+fn follow(session: &mut Session, router: &Router, link: &Link, now: Instant) {
     if router.is_remote() == session.is_active() {
         return;
     }
     if router.is_remote() {
         session.activate(now, "the cursor crossed the edge");
+        link.leaving(Leaving::ToPeer);
     } else if let Some(reason) = router.last_return() {
         session.deactivate(now, format_args!("{reason:?}"));
     }

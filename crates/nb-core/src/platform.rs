@@ -1,6 +1,8 @@
 //! Picks the platform crate for this OS.
 
-use nb_platform::{Display, InputCapture, InputInjector, Result, ScreenInfo, SecretStore};
+use nb_platform::{
+    Clipboard, Display, InputCapture, InputInjector, Result, ScreenInfo, SecretStore,
+};
 
 pub const INJECT_HELP: &str = "cannot control this computer. On macOS, allow the app that \
     runs the daemon (Terminal, VS Code...) in System Settings > Privacy & Security > \
@@ -74,6 +76,21 @@ pub fn watch_power(
 pub fn watch_power(
     _callback: Box<dyn Fn(nb_platform::PowerEvent) + Send + Sync>,
 ) -> Result<Box<dyn std::any::Any>> {
+    Err(nb_platform::PlatformError::Unsupported)
+}
+
+#[cfg(windows)]
+pub fn clipboard() -> Result<Box<dyn Clipboard>> {
+    Ok(Box::new(nb_platform_win::WinClipboard::new()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn clipboard() -> Result<Box<dyn Clipboard>> {
+    Ok(Box::new(nb_platform_mac::MacClipboard::new()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn clipboard() -> Result<Box<dyn Clipboard>> {
     Err(nb_platform::PlatformError::Unsupported)
 }
 

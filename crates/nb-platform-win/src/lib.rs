@@ -2,12 +2,14 @@
 #![cfg(windows)]
 
 mod capture;
+mod clipboard;
 mod injector;
 mod power;
 mod screens;
 mod secrets;
 
 pub use capture::WinCapture;
+pub use clipboard::WinClipboard;
 pub use injector::WinInjector;
 pub use power::WinPowerWatch;
 pub use screens::WinScreens;
