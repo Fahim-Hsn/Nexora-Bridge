@@ -3,10 +3,12 @@
 
 mod capture;
 mod injector;
+mod power;
 mod screens;
 mod secrets;
 
 pub use capture::WinCapture;
 pub use injector::WinInjector;
+pub use power::WinPowerWatch;
 pub use screens::WinScreens;
 pub use secrets::WinSecretStore;

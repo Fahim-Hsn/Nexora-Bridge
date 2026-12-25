@@ -1,6 +1,6 @@
 # Progress
-Current milestone: v0.3
-Current branch: feat/v0.3-quic
+Current milestone: v0.4
+Current branch: feat/v0.4-reliability
 
 ## v0.1 tasks
 - [x] [mac] nb-platform-mac: InputInjector via CGEventPost (relative move, buttons, double/triple click, drag) — `crates/nb-platform-mac`
@@ -36,12 +36,50 @@ Current branch: feat/v0.3-quic
 - [x] [any] mDNS (`mdns-sd`) `_nexora-bridge._udp.local`, find peers by device ID, fall back to the last known IP — `nb-net/src/discovery.rs` announces and browses (TXT: id, name, os, proto; instance name = device ID); two daemons on one Windows PC find each other in under 2 s and notice a goodbye. The daemon announces itself with `--link`, `--peer` and `--listen --allow`; the sender asks before every connection attempt for the address (mDNS → the IP on the command line → the last known IP in `peers.toml`), and a new address is written to `peers.toml` on a thread of its own. `--link` and `--peer` work without an IP when one computer is paired. Tested on loopback (a resolver that changes its answer is followed). Real machines 2026-12-25: `--link` without an IP on both, the Windows daemon found `Fahims-MacBook` at 192.168.0.12 within 1 s
 - [x] 🧑 Pair once, restart the router / change the IP → reconnects by itself — Fahim, 2026-12-25: everything works, and after a router restart both daemons connected again by themselves (Windows log: lost 20:06:01 UTC, connected again 20:09:55 and 20:09:57 while the router came back, 20 edge returns, no errors). Changed IP, 2026-12-25, both daemons on 9e0f13e: Fahim gave the Mac 192.168.0.50 by hand; the Windows log shows the connection lost at 20:22:28 UTC, mDNS reporting the new address at 20:22:32, `peers.toml` updated, and both directions connected again at 20:22:33
 
+## v0.4 tasks
+- [x] [any] Session state machine exactly as in ARCHITECTURE.md, every transition logged with its reason — `nb-core/src/session.rs`, one per direction; `Discovered` is left out because pairing is a separate run (DECISIONS 2026-12-25)
+- [x] [any] Heartbeat 500 ms, 2 s timeout, backoff 0.5/1/2/5 s — `nb-net/src/quic.rs`; the wait ends early for a new address, a connection from the peer, or wake-up
+- [x] [mac] Wake handling, permission polling — `nb-platform-mac/src/power.rs` with `IORegisterForSystemPower` (registration and clean stop tested, not yet a real sleep: that is part of the gate); the event tap is checked with `CGEventTapIsEnabled` every second and enabled again; `AXIsProcessTrusted` every 10 s on a thread of its own, a loss gives control back (`PermissionLost`). End-to-end test: sleep and a lost permission each give control back in under 1 s
+- [x] [win] Suspend/resume handling, hook watchdog — `power.rs` (registration and callback tested, not yet a real sleep: that is part of the gate); watchdog in `capture.rs`, tested with the real hooks (removed on purpose, back in 2 s)
+- [x] [any] `tracing` logs, daily rotation (7 days / 20 MB), 5000-event ring buffer; keystrokes never logged — `nb-core/src/logs.rs`, folder `logs` next to `config.toml`; crash report checked with a daemon that stops with an error, not with a real panic
+- [x] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s — `nb-core/tests/chaos.rs`, 5 % loss, up to 25 ms delay, outages of 0.3, 2.5 and 4 s; 20 of 20 repeated runs pass on Windows
+- [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time — running since 2026-12-25 12:30:24 UTC, v0.4 on both computers (PC 192.168.0.100, Mac 192.168.0.8), so it ends 2026-12-26 12:30 UTC at the earliest. Barrier still runs on the PC. Before that, with v0.3 on the Mac, the PC recovered from three short Mac sleeps (11:50 to 11:54 UTC)
+
 ## Waiting for Fahim
-Nothing right now.
+The v0.4 gate, with both daemons built from `feat/v0.4-reliability` and started with `--link` (no IP):
+
+Fahim chose the short gate: step 2 only, the 24 h soak is dropped. The first sleep test (12:47 UTC, a626e2e) found that a Mac with its lid closed took control and kept it; fixed in 2501712. Both computers run 2501712 since 13:13:18 UTC, and the count started again there.
+
+| # | Computer | Asleep (UTC) | Awake (UTC) | Back (UTC) | Result |
+|---|---|---|---|---|---|
+| 1 | Mac, lid | 13:14:36 (clamshell sleep 13:14:41) | 13:14:48 | 13:14:49.7 | Control went back to the PC when the lid closed; crosses refused while closed ("no screen"); both ways after opening |
+| 2 | PC | 13:16:50 (S3) | 13:17:15.7 | 13:17:19.3 | Control back to the Mac 155 ms after suspend; connected 3.6 s after wake. One SendInput "Access is denied" at suspend, harmless |
+
+Follow-up after the gate: `inject_failed` in `receiver.rs` is set once and never cleared, so after the SendInput error at suspend no later injection error is logged. Reset it on each `Enter` (still ERROR, once per visit), with a unit test.
+
+1. 24 h soak: leave both running for a day and use them as usual. Afterwards, send the log folders (`logs` next to `config.toml`: `~/Library/Application Support/NexoraBridge/logs` on the Mac, `%APPDATA%\NexoraBridge\logs` on Windows). Watch for stuck keys, a cursor that stays hidden, or a switch that does not work.
+2. 10 sleep/wake cycles, about 5 on each computer: put it to sleep (Mac: Apple menu > Sleep; Windows: Start > Power > Sleep), wait at least a minute, wake it, and check that the mouse crosses over again within a few seconds without restarting anything. Note the time of each cycle.
+3. Once on the Mac (optional): remove the terminal's Accessibility permission while the Mac controls Windows. Control should come back to the Mac within 10 s, with the cursor visible. Allow it again afterwards and restart the daemon.
+
+Pull request, to open at https://github.com/Fahim-Hsn/Nexora-Bridge/compare/main...feat/v0.4-reliability (`gh` is not installed on the PC); merge it after the gate:
+
+> **v0.4: reliability**
+>
+> - Session state machine; every change is logged with its reason
+> - Reconnect backoff 0.5/1/2/5 s, cut short by a new address, a connection from the peer or wake-up
+> - Sleep and wake-up on Windows and macOS: control returns before sleep, the connection is made anew after it
+> - Windows: a watchdog puts lost input hooks back. macOS: the event tap is enabled again, and a lost Accessibility permission gives control back
+> - Log files (7 days, 20 MB) and crash reports with the last 5000 events; keys are never logged
+> - Chaos test: loss, delay and outages up to 4 s leave no stuck keys, and the connection is back within 3 s
+>
+> Tests: fmt, clippy and all tests pass on Windows, macOS and Ubuntu (CI). Loopback on Windows: p99 0.33 ms, 13.4 MB.
+>
+> - [ ] 24 h soak without stuck keys
+> - [ ] 10 sleep/wake cycles, recovers every time
 
 ## Blocked
 ## Next session (Windows|macOS)
-v0.3 is complete: gate passed, pairing time limit and partial mDNS answers fixed. The PR to `main` waits for Fahim. After the merge: v0.4 (reliability) on `feat/v0.4-reliability`.
+Either: every coding task of v0.4 is done; the Mac work also passes all tests on Windows. Help Fahim with the gate above and record its results here.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.

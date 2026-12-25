@@ -18,7 +18,7 @@ use nb_core::peers::{Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::target::Target;
-use nb_core::{sender, Link};
+use nb_core::{logs, sender, Link};
 use nb_net::{Allow, Announcement, Discovery, Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{InputInjector, ScreenInfo};
 
@@ -32,11 +32,20 @@ fn main() -> anyhow::Result<()> {
         Err(e) => anyhow::bail!("{e}\n\n{}", args::USAGE),
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let logs = logs::init(nb_core::config::dir().map(|dir| dir.join("logs")))?;
+    logs.dump_on_panic();
+    let result = run(args);
+    match &result {
+        Ok(()) => tracing::info!("stopped"),
+        Err(e) => {
+            tracing::error!("stopped: {e:#}");
+            logs.dump(&format!("{e:?}"));
+        }
+    }
+    result
+}
+
+fn run(args: args::Args) -> anyhow::Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         proto = nb_protocol::PROTO_VERSION,
@@ -65,6 +74,8 @@ fn main() -> anyhow::Result<()> {
                 (target.trust, Allow::Ip(allow), discovery)
             };
             let (mut net, mut receiver) = listen(&identity, trust, allow, &config, dry_run)?;
+            let _power = watch_power(receiver.link());
+            watch_permission(receiver.link());
             serve(&mut net, &mut receiver, &stop)?;
         }
         Mode::Peer(ip) => {
@@ -74,18 +85,13 @@ fn main() -> anyhow::Result<()> {
                 .peer
                 .as_ref()
                 .and_then(|_| announce(&identity, config.port));
-            control(
-                &identity,
-                &target,
-                discovery,
-                config,
-                &Link::default(),
-                &stop,
-            )?
+            let link = Arc::new(Link::default());
+            let _power = watch_power(link.clone());
+            watch_permission(link.clone());
+            control(&identity, &target, discovery, config, &link, &stop)?
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
-    tracing::info!("stopped");
     Ok(())
 }
 
@@ -108,6 +114,8 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         false,
     )?;
     let link = receiver.link();
+    let _power = watch_power(link.clone());
+    watch_permission(link.clone());
     std::thread::scope(|s| {
         let served = s.spawn(move || {
             let result = serve(&mut net, &mut receiver, stop);
@@ -120,6 +128,53 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         served.join().expect("receiver thread panicked")?;
         result
     })
+}
+
+/// Without it the heartbeat still notices the sleep, only later.
+fn watch_power(link: Arc<Link>) -> Option<Box<dyn std::any::Any>> {
+    platform::watch_power(Box::new(move |event| link.power(event)))
+        .inspect_err(|e| tracing::warn!("sleep and wake-up are not noticed: {e}"))
+        .ok()
+}
+
+/// How often to ask macOS whether the Accessibility permission is still there.
+const PERMISSION_POLL: Duration = Duration::from_secs(10);
+
+/// Notice when the permission to capture and inject is taken away while the daemon runs:
+/// the grab would stop working with the cursor still hidden. On a thread of its own, so the
+/// question never waits on the input path. Only macOS can take it away.
+fn watch_permission(link: Arc<Link>) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let watch = move || {
+        let mut allowed = platform::input_allowed();
+        loop {
+            std::thread::sleep(PERMISSION_POLL);
+            let now = platform::input_allowed();
+            if now == allowed {
+                continue;
+            }
+            allowed = now;
+            if now {
+                tracing::info!(
+                    "the Accessibility permission is back; restart the daemon if input does not work"
+                );
+            } else {
+                tracing::warn!(
+                    "the Accessibility permission was taken away: control returns to this \
+                     computer, and input from the other one is ignored by macOS"
+                );
+                link.permission_lost.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("permission-watch".into())
+        .spawn(watch)
+    {
+        tracing::warn!("a lost Accessibility permission is not noticed: {e}");
+    }
 }
 
 fn listen(

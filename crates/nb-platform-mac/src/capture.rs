@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use core_foundation::base::TCFType;
 use core_foundation::runloop::{kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoop};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -34,6 +35,7 @@ extern "C" {
     // The core-graphics crate drops the bits that tell left from right.
     fn CGEventGetFlags(event: core_graphics::sys::CGEventRef) -> u64;
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
+    fn CGEventTapIsEnabled(tap: core_foundation::mach_port::CFMachPortRef) -> bool;
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
 }
 
@@ -218,6 +220,13 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
         if state.disabled.take() {
             tap.enable();
             tracing::warn!("macOS had disabled the event tap; enabled it again");
+        }
+        // macOS does not always say so, for example around sleep. Checked at least once
+        // a second (`IDLE`); a cheap call that only reads the tap's state.
+        // SAFETY: the port belongs to `tap`, which lives until the end of this function.
+        if !unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) } {
+            tap.enable();
+            tracing::warn!("the event tap was off without notice; enabled it again");
         }
         wait = if state.outbox.borrow_mut().flush() == Sent::Waiting {
             RETRY
