@@ -39,21 +39,21 @@ Current branch: feat/v0.4-reliability
 ## v0.4 tasks
 - [x] [any] Session state machine exactly as in ARCHITECTURE.md, every transition logged with its reason — `nb-core/src/session.rs`, one per direction; `Discovered` is left out because pairing is a separate run (DECISIONS 2026-12-25)
 - [x] [any] Heartbeat 500 ms, 2 s timeout, backoff 0.5/1/2/5 s — `nb-net/src/quic.rs`; the wait ends early for a new address, a connection from the peer, or wake-up
-- [ ] [mac] Wake handling (NSWorkspaceDidWakeNotification), permission polling
+- [x] [mac] Wake handling, permission polling — `nb-platform-mac/src/power.rs` with `IORegisterForSystemPower` (registration and clean stop tested, not yet a real sleep: that is part of the gate); the event tap is checked with `CGEventTapIsEnabled` every second and enabled again; `AXIsProcessTrusted` every 10 s on a thread of its own, a loss gives control back (`PermissionLost`). End-to-end test: sleep and a lost permission each give control back in under 1 s
 - [x] [win] Suspend/resume handling, hook watchdog — `power.rs` (registration and callback tested, not yet a real sleep: that is part of the gate); watchdog in `capture.rs`, tested with the real hooks (removed on purpose, back in 2 s)
 - [x] [any] `tracing` logs, daily rotation (7 days / 20 MB), 5000-event ring buffer; keystrokes never logged — `nb-core/src/logs.rs`, folder `logs` next to `config.toml`; crash report checked with a daemon that stops with an error, not with a real panic
 - [x] [any] Chaos test in CI (Linux, fake platform): loss/delay/drop → no stuck keys, reconnect ≤ 3 s — `nb-core/tests/chaos.rs`, 5 % loss, up to 25 ms delay, outages of 0.3, 2.5 and 4 s; 20 of 20 repeated runs pass on Windows
 - [ ] 🧑 24 h soak + 10 sleep/wake cycles, recovers every time
 
 ## Waiting for Fahim
-Nothing right now.
+The v0.4 gate, with both daemons built from `feat/v0.4-reliability` and started with `--link` (no IP):
+1. 24 h soak: leave both running for a day and use them as usual. Afterwards, send the log folders (`logs` next to `config.toml`: `~/Library/Application Support/NexoraBridge/logs` on the Mac, `%APPDATA%\NexoraBridge\logs` on Windows). Watch for stuck keys, a cursor that stays hidden, or a switch that does not work.
+2. 10 sleep/wake cycles, about 5 on each computer: put it to sleep (Mac: Apple menu > Sleep; Windows: Start > Power > Sleep), wait at least a minute, wake it, and check that the mouse crosses over again within a few seconds without restarting anything. Note the time of each cycle.
+3. Once on the Mac (optional): remove the terminal's Accessibility permission while the Mac controls Windows. Control should come back to the Mac within 10 s, with the cursor visible. Allow it again afterwards and restart the daemon.
 
 ## Blocked
 ## Next session (Windows|macOS)
-macOS: the last coding task of v0.4 is `[mac]`.
-1. Sleep and wake-up: implement `platform::watch_power` (`nb-core/src/platform.rs`) for macOS with `NSWorkspaceWillSleepNotification` / `NSWorkspaceDidWakeNotification` (or `IORegisterForSystemPower`, which needs no AppKit). It passes `PowerEvent::Suspend` / `Resume` on; the shared code does the rest. Until then the daemon logs "sleep and wake-up are not noticed". Re-enable the event tap after waking.
-2. Permission polling: `AXIsProcessTrusted` every 10 s; log a warning when the permission is lost, and give control back.
-3. Run `cargo test --all` there, then open the PR and write the steps for the gate (24 h soak, 10 sleep/wake cycles) under "Waiting for Fahim".
+Either: every coding task of v0.4 is done. Check the Mac work on Windows (`cargo test --all`), then help Fahim with the gate above and record its results here.
 
 ## Notes
 - 2026-12-21, Windows with synthetic input through the real hooks, router and loopback UDP into a fake Mac (scratch build that accepts injected events, not in the repo): switch, distance equal to Windows, click order, nothing leaks to Windows, Ctrl+Alt+Home, peer loss after 1.6 s, held button released; input to inject p50 0.12 ms, p99 0.74 ms. Still open: the physical mouse, the real Mac and the LAN.
