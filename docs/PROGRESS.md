@@ -61,7 +61,7 @@ Fahim chose the short gate: step 2 only, the 24 h soak is dropped. The first sle
 | 7 | PC | 21:31:25.1 (S3) | 21:31:44.8 | 21:31:48.4 | Connected 3.7 s after wake |
 | 8 | Mac | 21:32:55 (dark wake 21:32:57–33:06) | 21:33:14 | 21:33:15.6 | One cross refused during the dark wake ("no screen"); connected 0.6 s after wake |
 | 9 | PC | 21:33:33.3 (S3) | 21:33:52.7 | 21:33:56.0 | Connected 3.3 s after wake |
-| 10 | Mac | 21:37:09 (controlled by the PC until 21:37:04) | 21:40:53 | 21:40:54.4 | 3 min 44 s asleep; control went back to the PC before sleep; after wake the PC crossed to the Mac at 21:40:58.1 and back at 21:40:58.5 |
+| 10 | Mac | 21:37:09 (controlled by the PC until 21:37:04) | 21:40:53 | 21:40:54.4 | 3 min 44 s asleep; control went back to the PC before sleep; after wake the PC crossed to the Mac at 21:40:58.1 and back at 21:40:58.5, and the Mac controlled the PC at 21:43:44 |
 
 Not counted: Mac lid closes of 6 s (21:18) and 4 s (21:32:00), a Mac sleep of 14 s (21:34:41), and 21:19–21:26, when the Mac never slept. No ERROR in this run; the only WARNs were the expected "no screen" refusals and one hook watchdog reinstall on the PC after wake (21:01:42).
 
