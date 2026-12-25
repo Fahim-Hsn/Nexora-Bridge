@@ -54,6 +54,10 @@ Fahim chose the short gate: step 2 only, the 24 h soak is dropped. The first sle
 |---|---|---|---|---|---|
 | 1 | Mac, lid | 13:14:36 (clamshell sleep 13:14:41) | 13:14:48 | 13:14:49.7 | Control went back to the PC when the lid closed; crosses refused while closed ("no screen"); both ways after opening |
 | 2 | PC | 13:16:50 (S3) | 13:17:15.7 | 13:17:19.3 | Control back to the Mac 155 ms after suspend; connected 3.6 s after wake. One SendInput "Access is denied" at suspend, harmless |
+| 3 | Mac | 20:59:38 (Apple menu > Sleep) | 21:01:57 | 21:01:58.8 | Both computers slept together. A dark wake at 21:01:32–41 connected and refused one cross ("no screen"); 1.4 s after the full wake both ways worked |
+| 4 | PC | 20:59:43.7 (S3) | 21:01:17.7 | 21:01:34.1 | The 16 s came from the Mac still being asleep; the hook watchdog reinstalled the hooks after wake |
+
+The daemons stopped at 13:20 (PC) and 14:41 (Mac) UTC because they were children of the Claude sessions' shells; since 20:52:37 UTC Fahim runs both in his own terminals (2501712), and the count went on from there.
 
 Follow-up after the gate: `inject_failed` in `receiver.rs` is set once and never cleared, so after the SendInput error at suspend no later injection error is logged. Reset it on each `Enter` (still ERROR, once per visit), with a unit test.
 
