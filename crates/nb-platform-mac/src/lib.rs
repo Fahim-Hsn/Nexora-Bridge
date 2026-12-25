@@ -7,12 +7,14 @@ mod cursor;
 mod injector;
 mod keyboard;
 mod lock;
+mod power;
 mod screens;
 mod scroll;
 mod secrets;
 
 pub use capture::MacCapture;
 pub use injector::MacInjector;
+pub use power::MacPowerWatch;
 pub use screens::MacScreens;
 pub use secrets::MacSecretStore;
 
