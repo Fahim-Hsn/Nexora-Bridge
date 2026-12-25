@@ -65,11 +65,13 @@ Fahim chose the short gate: step 2 only, the 24 h soak is dropped. The first sle
 
 Not counted: Mac lid closes of 6 s (21:18) and 4 s (21:32:00), a Mac sleep of 14 s (21:34:41), and 21:19–21:26, when the Mac never slept. No ERROR in this run; the only WARNs were the expected "no screen" refusals and one hook watchdog reinstall on the PC after wake (21:01:42).
 
-**Gate passed: 10 of 10 (Mac 5, PC 5), 2026-12-25.** Waiting for Fahim to merge PR #4.
+The hook watchdog also worked in real use: at 21:42:43 UTC, while the PC controlled the Mac, it reinstalled the hooks after Barrier (restarted on the PC at 21:34:02) had put its own hook in front of ours; control stayed with the Mac.
+
+**Gate passed: 10 of 10 (Mac 5, PC 5), 2026-12-25.** PR #4 was merged at 14:21 UTC, before the gate finished; the gate results and the follow-up go to main with `fix/v0.4-followups`.
 
 The daemons stopped at 13:20 (PC) and 14:41 (Mac) UTC because they were children of the Claude sessions' shells; since 20:52:37 UTC Fahim runs both in his own terminals (2501712), and the count went on from there.
 
-Follow-up after the gate: `inject_failed` in `receiver.rs` is set once and never cleared, so after the SendInput error at suspend no later injection error is logged. Reset it on each `Enter` (still ERROR, once per visit), with a unit test.
+Follow-up after the gate, done on `fix/v0.4-followups`: `inject_failed` in `receiver.rs` was set once and never cleared, so after the SendInput error at suspend no later injection error would have been logged. It is now reset on each `Enter` (still ERROR, once per visit), with a unit test.
 
 1. 24 h soak: leave both running for a day and use them as usual. Afterwards, send the log folders (`logs` next to `config.toml`: `~/Library/Application Support/NexoraBridge/logs` on the Mac, `%APPDATA%\NexoraBridge\logs` on Windows). Watch for stuck keys, a cursor that stays hidden, or a switch that does not work.
 2. 10 sleep/wake cycles, about 5 on each computer: put it to sleep (Mac: Apple menu > Sleep; Windows: Start > Power > Sleep), wait at least a minute, wake it, and check that the mouse crosses over again within a few seconds without restarting anything. Note the time of each cycle.

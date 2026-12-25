@@ -47,6 +47,9 @@ pub struct Receiver<I, S> {
     link: Arc<Link>,
     last_heard: Option<Instant>,
     session: Session,
+    /// An injection failed during this visit; logged once per visit, because it can happen
+    /// hundreds of times per second. A failure at sleep, when Windows already shows the
+    /// secure desktop, must not hide a later one.
     inject_failed: bool,
     /// When the screens were last looked at while controlled.
     screens_checked: Option<Instant>,
@@ -137,6 +140,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                         self.session.activate(now, "the peer took control");
                         self.set_control(Some((seq, edge)));
                         self.screens_checked = Some(now);
+                        self.inject_failed = false;
                         let (x, y) = edge.point(y, ENTER_INSET);
                         self.injector.mouse_move_abs(x, y)
                     }
@@ -369,8 +373,9 @@ mod tests {
         Key(u16, bool),
     }
 
+    /// The third field makes every relative movement fail.
     #[derive(Default)]
-    struct Recorder(Vec<Did>, Option<(i32, i32)>);
+    struct Recorder(Vec<Did>, Option<(i32, i32)>, bool);
 
     impl InputInjector for Recorder {
         fn key(&mut self, hid: u16, down: bool) -> Result<()> {
@@ -378,6 +383,9 @@ mod tests {
             Ok(())
         }
         fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
+            if self.2 {
+                return Err(nb_platform::PlatformError::Os("refused".into()));
+            }
             self.0.push(Did::Rel(dx, dy));
             Ok(())
         }
@@ -587,6 +595,30 @@ mod tests {
         assert!(!r.link().controlled.load(Ordering::SeqCst));
         assert_eq!(r.injector.0.last(), Some(&Did::Button(Button::Left, false)));
         assert_eq!(r.check_screens(gone + SCREEN_CHECK), None, "said once");
+    }
+
+    #[test]
+    fn an_injection_failure_is_reported_again_on_the_next_visit() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let enter = Msg::Enter {
+            x: NORM_MAX,
+            y: 0,
+            mods: 0,
+            seq: 1,
+        };
+        let motion = Msg::Motion {
+            seq: 1,
+            dx: -1,
+            dy: 0,
+        };
+        r.handle(&enter, false, now);
+        r.injector.2 = true;
+        r.handle(&motion, false, now);
+        assert!(r.inject_failed);
+        r.handle(&Msg::Leave { seq: 1 }, false, now);
+        assert!(r.inject_failed, "still quiet until the next visit");
+        r.handle(&enter, false, now);
+        assert!(!r.inject_failed);
     }
 
     #[test]
