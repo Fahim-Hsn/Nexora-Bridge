@@ -87,9 +87,10 @@ No params. Result: `{"subscribed": true}`, then on the same connection:
 
 - `{"method": "status", "params": <same object as status.get>}` once at once, then whenever a field other than `since_ms`, `rtt_us` or `last_event_ms` changes.
 - `{"method": "rtt", "params": {"t_ms": <ms since the daemon started>, "rtt_us": 2400}}` for each heartbeat answer of the outgoing direction, at most one every 500 ms. The UI keeps the last 60 s for the heartbeat strip and computes p50/p99 itself.
-- `{"method": "activity", "params": {"dir": "outgoing" | "incoming", "events_per_s": 140}}` once a second while a direction is `active`, for the speed of the particles. Only counts; never which keys.
+- `{"method": "activity", "params": {"dir": "outgoing" | "incoming", "events_per_s": 140}}` once a second while a direction is `active`, for the speed of the particles. Only counts; never which keys. Not sent yet in v0.6.
+- `{"method": "clipboard", "params": {"dir": "sent" | "received", "kind": "text" | "image", "bytes": 1277, "t_ms": <unix ms>}}` each time a clipboard content crosses, as the log's "clipboard sent" and "clipboard received". Never the content.
 
-`status.unsubscribe` stops all three. Closing the connection does too.
+`status.unsubscribe` stops them all. Closing the connection does too.
 
 ### peers.list
 
@@ -183,6 +184,14 @@ Params: `{"to": "peer"}` or `{"to": "local"}`. Moves control as if the cursor ha
 ### control.lock
 
 Params: `{"locked": true}` or `{"locked": false}`. While locked, the cursor does not cross the edge; the return hotkeys and `control.switch` still work. Not saved: a restart unlocks. Result: `{"ok": true}`. Errors: `invalid_params`.
+
+### clipboard.get
+
+No params. Result: `{"enabled": true, "limit_mb": 50, "recent": [<clipboard notification params>, …]}`: the last 20 contents that crossed, newest first, kept in memory only. `enabled` is false when `clipboard_mb` is 0 or the sync is paused; `status.clipboard.enabled` is the same.
+
+### clipboard.set
+
+Params: `{"enabled": false}` or `{"enabled": true}`. Pauses or resumes the sync at once, without changing `config.toml`. While paused nothing is sent or taken over; after resuming, the newest copy goes at the next move of control. A restart resumes. Result: `{"ok": true}`. Errors: `invalid_params`, `invalid_config` (resuming while `clipboard_mb` is 0).
 
 ## Testing
 

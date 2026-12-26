@@ -625,3 +625,48 @@ fn diag_export_writes_one_zip_without_keys() {
         .unwrap();
     assert_eq!(error_code(&answer), code::IO);
 }
+
+#[test]
+fn the_clipboard_pauses_at_once_and_reports_what_crossed() {
+    use nb_net::Clip;
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    assert_eq!(
+        result(ui.call("clipboard.get", Value::Null).unwrap()),
+        json!({"enabled": true, "limit_mb": 50, "recent": []})
+    );
+    result(ui.call("status.subscribe", Value::Null).unwrap());
+    ui.wait_for("status").unwrap();
+
+    d.link.clip.record(true, &Clip::Text("abc".into()));
+    let n = ui.wait_for("clipboard").unwrap()["params"].clone();
+    assert_eq!(
+        (n["dir"].clone(), n["kind"].clone(), n["bytes"].clone()),
+        (json!("sent"), json!("text"), json!(3))
+    );
+    assert!(n["t_ms"].as_u64().unwrap() > 1_700_000_000_000, "unix ms");
+    d.link.clip.record(false, &Clip::Png(vec![0; 10]));
+    assert_eq!(
+        ui.wait_for("clipboard").unwrap()["params"]["dir"],
+        "received"
+    );
+    let recent = result(ui.call("clipboard.get", Value::Null).unwrap())["recent"].clone();
+    assert_eq!(recent[0]["kind"], "image", "newest first");
+    assert_eq!(recent[1]["kind"], "text");
+
+    assert_eq!(
+        result(ui.call("clipboard.set", json!({"enabled": false})).unwrap()),
+        json!({"ok": true})
+    );
+    assert!(d.link.clip.is_paused());
+    let status = ui.wait_for("status").unwrap();
+    assert_eq!(status["params"]["clipboard"]["enabled"], false);
+    assert_eq!(
+        result(ui.call("clipboard.get", Value::Null).unwrap())["enabled"],
+        false
+    );
+    result(ui.call("clipboard.set", json!({"enabled": true})).unwrap());
+    assert!(!d.link.clip.is_paused());
+    let answer = ui.call("clipboard.set", json!({})).unwrap();
+    assert_eq!(error_code(&answer), code::INVALID_PARAMS);
+}
