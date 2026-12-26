@@ -71,6 +71,65 @@ thread_local! {
     static CENTERED_AT: Cell<Option<u32>> = const { Cell::new(None) };
     /// Time stamp of the last event any hook saw, injected ones included.
     static LAST_HOOK: Cell<u32> = const { Cell::new(0) };
+    static MOTION: Cell<MotionStats> = Cell::default();
+}
+
+/// What the mouse hook saw during a grab since the last report. Plain counters, so the hook
+/// only adds; the message loop logs them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MotionStats {
+    n: u32,
+    sum: (i64, i64),
+    min: (i32, i32),
+    max: (i32, i32),
+    /// Movements dropped by [`is_stale`].
+    stale: u32,
+    /// Movements that a program made. They pass the hook and move the real cursor.
+    injected: u32,
+    /// The cursor before the last movement, and the position Windows proposed for it.
+    cursor: (i32, i32),
+    proposed: (i32, i32),
+}
+
+impl MotionStats {
+    fn add(&mut self, cursor: (i32, i32), proposed: (i32, i32)) {
+        let (dx, dy) = (proposed.0 - cursor.0, proposed.1 - cursor.1);
+        if self.n == 0 {
+            (self.min, self.max) = ((dx, dy), (dx, dy));
+        }
+        self.n += 1;
+        self.sum = (self.sum.0 + i64::from(dx), self.sum.1 + i64::from(dy));
+        self.min = (self.min.0.min(dx), self.min.1.min(dy));
+        self.max = (self.max.0.max(dx), self.max.1.max(dy));
+        (self.cursor, self.proposed) = (cursor, proposed);
+    }
+}
+
+fn count_motion(change: impl FnOnce(&mut MotionStats)) {
+    let mut stats = MOTION.get();
+    change(&mut stats);
+    MOTION.set(stats);
+}
+
+/// Log the motion of the last second at debug level. Called from the message loop, never
+/// from a hook.
+fn report_motion() {
+    let m = MOTION.take();
+    if m == MotionStats::default() {
+        return;
+    }
+    tracing::debug!(
+        n = m.n,
+        sum = ?m.sum,
+        min = ?m.min,
+        max = ?m.max,
+        stale = m.stale,
+        injected = m.injected,
+        last_cursor = ?m.cursor,
+        last_proposed = ?m.proposed,
+        cursor_now = ?WinScreens.cursor_pos(),
+        "motion while grabbed"
+    );
 }
 
 /// Captures mouse, wheel and keyboard.
@@ -198,7 +257,10 @@ impl Session {
         while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
             match msg.message {
                 WM_GRABBED => center_cursor(),
-                WM_TIMER if msg.wParam == self.watchdog => self.check_hooks(),
+                WM_TIMER if msg.wParam == self.watchdog => {
+                    self.check_hooks();
+                    report_motion();
+                }
                 WM_TIMER => retry(),
                 #[cfg(test)]
                 WM_TEST_LOSE_HOOKS => {
@@ -305,14 +367,16 @@ fn input_desktop_is_ours() -> bool {
 /// No `ClipCursor` here: a clip outlives a killed process and would lock the user out.
 fn center_cursor() {
     // SAFETY: these calls have no preconditions.
-    let now = unsafe {
-        SetCursorPos(
+    let (center, moved, now) = unsafe {
+        let center = (
             GetSystemMetrics(SM_CXSCREEN) / 2,
             GetSystemMetrics(SM_CYSCREEN) / 2,
         );
-        GetTickCount()
+        let moved = SetCursorPos(center.0, center.1) != 0;
+        (center, moved, GetTickCount())
     };
     CENTERED_AT.set(Some(now));
+    tracing::debug!(?center, moved, cursor = ?WinScreens.cursor_pos(), "cursor after centering");
 }
 
 /// Hand an event to the router without blocking.
@@ -356,6 +420,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 /// see the event.
 fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32)) -> bool {
     if info.flags & LLMHF_INJECTED != 0 {
+        if grab && message == WM_MOUSEMOVE {
+            count_motion(|m| m.injected += 1);
+        }
         return false;
     }
     if message == WM_MOUSEMOVE {
@@ -363,7 +430,10 @@ fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32))
         if !grab {
             emit(RawEvent::MousePos { x, y });
         } else if is_stale(info.time) {
+            count_motion(|m| m.stale += 1);
             return true;
+        } else {
+            count_motion(|m| m.add(cursor, (x, y)));
         }
         let (dx, dy) = (x - cursor.0, y - cursor.1);
         if (dx, dy) != (0, 0) {
@@ -643,6 +713,33 @@ mod tests {
         info.time = 6;
         assert!(on_mouse(WM_MOUSEMOVE, &info, true, (100, 100)));
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn motion_is_counted_only_while_grabbed() {
+        let _rx = connect();
+        MOTION.take();
+        on_mouse(WM_MOUSEMOVE, &at(7, 7), false, (0, 0));
+        assert_eq!(MOTION.get(), MotionStats::default());
+
+        on_mouse(WM_MOUSEMOVE, &at(103, 99), true, (100, 100));
+        on_mouse(WM_MOUSEMOVE, &at(95, 104), true, (100, 100));
+        let mut injected = at(0, 0);
+        injected.flags = LLMHF_INJECTED;
+        on_mouse(WM_MOUSEMOVE, &injected, true, (100, 100));
+        CENTERED_AT.set(Some(0));
+        on_mouse(WM_MOUSEMOVE, &at(0, 0), true, (100, 100));
+        let expected = MotionStats {
+            n: 2,
+            sum: (-2, 3),
+            min: (-5, -1),
+            max: (3, 4),
+            stale: 1,
+            injected: 1,
+            cursor: (100, 100),
+            proposed: (95, 104),
+        };
+        assert_eq!(MOTION.get(), expected);
     }
 
     #[test]
