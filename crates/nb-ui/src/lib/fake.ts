@@ -59,7 +59,7 @@ export function fakeTransport(): Transport {
     const inState: Direction["state"] = s === "active" || s === "connected" ? "connected" : outState;
     return {
       ipc_version: 1,
-      version: "0.6.0",
+      version: "1.0.0",
       device: ME,
       mode: peer ? "link" : "idle",
       peer,

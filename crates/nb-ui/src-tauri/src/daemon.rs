@@ -56,6 +56,93 @@ fn spawn() -> io::Result<Child> {
     command.spawn()
 }
 
+/// The logon task that the Windows installer makes (windows/hooks.nsh). It gives the daemon
+/// administrator rights, which the window does not have.
+#[cfg(windows)]
+mod task {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+
+    const NAME: &str = "Nexora Bridge";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// The task scheduler and the daemon together take a little longer than the daemon alone.
+    const START: Duration = Duration::from_secs(4);
+
+    /// Is this the installed program, not a build folder? The installer leaves its uninstaller
+    /// next to it.
+    fn installed() -> bool {
+        std::env::current_exe().is_ok_and(|exe| exe.with_file_name("uninstall.exe").is_file())
+    }
+
+    /// Start the daemon with the task. `None` if there is no task to start.
+    pub fn start(ipc: &Ipc) -> Option<io::Result<()>> {
+        if !installed() {
+            return None;
+        }
+        let schtasks = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/schtasks.exe");
+        let status = Command::new(schtasks)
+            .args(["/run", "/tn", NAME])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            return None;
+        }
+        let end = Instant::now() + START;
+        while !ipc.connected() {
+            if Instant::now() > end {
+                return Some(Err(io::Error::other(
+                    "the daemon did not start; its log says why",
+                )));
+            }
+            std::thread::sleep(LOOK);
+        }
+        Some(Ok(()))
+    }
+}
+
+fn launch(ipc: &Ipc) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Some(result) = task::start(ipc) {
+        return result;
+    }
+    settle(spawn()?, ipc)
+}
+
+/// What the logon task runs: the daemon without a console window. Waits for it and passes on
+/// its exit code, so that the task starts it again after a crash.
+#[cfg(windows)]
+pub fn run() -> i32 {
+    spawn()
+        .and_then(|mut child| child.wait())
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(1)
+}
+
+/// For the installer: stop the daemon that runs now, if any, and report whether that worked.
+#[cfg(windows)]
+pub fn stop_running() -> i32 {
+    let ipc = Ipc::new();
+    let (found, wait) = std::sync::mpsc::channel();
+    let missing = found.clone();
+    ipc.run(
+        |_, _| {},
+        move |up| {
+            let _ = found.send(up);
+        },
+        move || {
+            let _ = missing.send(false);
+        },
+    );
+    match wait.recv() {
+        Ok(true) => i32::from(stop(&ipc).is_err()),
+        _ => 0,
+    }
+}
+
 /// Wait for the daemon to answer. `Err` if it ended at once instead.
 fn settle(mut child: Child, ipc: &Ipc) -> io::Result<()> {
     let end = Instant::now() + EARLY;
@@ -78,7 +165,7 @@ pub fn start(ipc: &Ipc) -> io::Result<()> {
     if ipc.connected() {
         return Ok(());
     }
-    settle(spawn()?, ipc)
+    launch(ipc)
 }
 
 /// Ask the daemon to stop: it gives control back and releases every held key first.
@@ -114,7 +201,7 @@ pub fn restart(ipc: &Ipc) -> io::Result<()> {
     // The old one closes the connection a moment before it lets go of its port.
     let end = Instant::now() + GOODBYE;
     loop {
-        match settle(spawn()?, ipc) {
+        match launch(ipc) {
             Err(_) if Instant::now() < end => std::thread::sleep(LOOK),
             result => return result,
         }

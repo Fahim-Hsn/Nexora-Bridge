@@ -148,6 +148,13 @@ fn show(app: &AppHandle) {
 }
 
 fn main() {
+    // Without a window, for the logon task and the installer.
+    #[cfg(windows)]
+    match std::env::args().nth(1).as_deref() {
+        Some("--daemon") => std::process::exit(daemon::run()),
+        Some("--stop-daemon") => std::process::exit(daemon::stop_running()),
+        _ => {}
+    }
     let ipc = Ipc::new();
     tauri::Builder::default()
         .manage(ipc.clone())
