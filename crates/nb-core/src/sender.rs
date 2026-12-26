@@ -149,7 +149,8 @@ fn follow(session: &mut Session, router: &Router, link: &Link, now: Instant) {
         return;
     }
     if router.is_remote() {
-        session.activate(now, "the cursor crossed the edge");
+        // By the edge or by control.switch from the UI.
+        session.activate(now, "control went to the peer");
         link.leaving(Leaving::ToPeer);
     } else if let Some(reason) = router.last_return() {
         session.deactivate(now, format_args!("{reason:?}"));
