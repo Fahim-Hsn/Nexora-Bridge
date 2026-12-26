@@ -2,7 +2,7 @@
   // The monitors as tiles with their real proportions. Drag the other computer's screens to
   // the side where it really stands; they snap to the left or right edge, which then glows.
   import { live } from "../lib/state.svelte";
-  import { describe, type Layout, type Screen } from "../lib/ipc";
+  import { describe, type Layout, type Os, type Screen } from "../lib/ipc";
 
   let layout = $state<Layout | null>(null);
   let error = $state("");
@@ -19,18 +19,20 @@
   const AREA_H = 210;
   const GAP = 6;
 
-  // Both groups in one scale, so that sizes compare honestly (logical points).
-  function bounds(screens: Screen[]) {
-    const w = Math.max(...screens.map((s) => (s.x + s.w) / s.scale)) - Math.min(...screens.map((s) => s.x / s.scale));
-    const h = Math.max(...screens.map((s) => (s.y + s.h) / s.scale)) - Math.min(...screens.map((s) => s.y / s.scale));
+  // Both groups in one scale, so that sizes compare honestly (logical points). macOS reports
+  // displays in points already; Windows, DPI aware, in pixels, so those are divided by the scale.
+  function bounds(screens: Screen[], os: Os | undefined) {
+    const d = (s: Screen) => (os === "windows" ? s.scale : 1);
+    const w = Math.max(...screens.map((s) => (s.x + s.w) / d(s))) - Math.min(...screens.map((s) => s.x / d(s)));
+    const h = Math.max(...screens.map((s) => (s.y + s.h) / d(s))) - Math.min(...screens.map((s) => s.y / d(s)));
     return { w, h };
   }
 
   const geo = $derived.by(() => {
     const l: Layout | null = layout;
     if (!l || l.local.length === 0) return null;
-    const local = bounds(l.local);
-    const peer = l.peer.length ? bounds(l.peer) : { w: local.w, h: local.h };
+    const local = bounds(l.local, live.status?.device.os);
+    const peer = l.peer.length ? bounds(l.peer, live.status?.peer?.os) : { w: local.w, h: local.h };
     const k = Math.min((AREA_W - 40) / (local.w + peer.w + GAP), (AREA_H - 40) / Math.max(local.h, peer.h));
     const lw = local.w * k, lh = local.h * k, pw = peer.w * k, ph = peer.h * k;
     const total = lw + GAP + pw;
