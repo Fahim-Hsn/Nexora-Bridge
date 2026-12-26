@@ -57,7 +57,7 @@ Current branch: feat/v0.6-ui
 - [x] [any] `crates/nb-ui`: Tauri v2 + Svelte following AGENT_PLAN §2b, tokens first in `src/theme.ts`; pages Bridge, Devices, Layout, Keys, Diagnostics, About; tray with status; fonts bundled; dev-mode fake IPC server — Svelte 5 + Vite; the fake daemon (`src/lib/fake.ts`, scenes with `?scene=`) is only in dev builds or with `VITE_FAKE=1`. `src-tauri`: IPC client over `interprocess` with reconnect, tray glyph per link state (template image on macOS), closing hides the window. Builds and its unit tests pass on macOS; not yet run against the real daemon
 - [ ] [any] Daemon side of the UI: pairing inside the running daemon (`peers.pair`/`confirm`); `diag.run`/`export`; an `idle` mode that serves IPC before pairing. Done: peer side from `layout.toml` instead of the fixed `PEER_SIDE`; `layout.set`, `config.set` (checked, then written atomically; changes wait for a restart), `control.switch`, `control.lock`
 - [ ] [win] Image clipboard: DIB ↔ PNG, and PNG in the shared clipboard sync
-- [ ] [mac] Image clipboard: TIFF/PNG ↔ PNG
+- [x] [mac] Image clipboard: TIFF/PNG ↔ PNG — `MacClipboard::read_png` / `write_png` with `NSBitmapImageRep`: PNG as it is, TIFF turned into PNG; writes PNG and TIFF. Concealed or transient items and copied Finder files (their icon comes as an image) give `None`. Tested on named pasteboards; the core wiring and the wire kind are the Windows side's
 - [x] [any] Screenshots of every screen in both themes in `docs/ui/` — 20 pictures from the fake daemon at 420×640, browser rendering (no window frame)
 - [ ] 🧑 A new user sets up in 2 minutes without touching config files
 - [ ] 🧑 Fahim approves the look from the `docs/ui/` screenshots
