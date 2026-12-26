@@ -158,7 +158,7 @@ pub fn connect(endpoint: &str) -> io::Result<Stream> {
 }
 
 /// Listen at `endpoint`. Only the user running the daemon may connect: on Windows the pipe
-/// gets a security descriptor for its owner; on macOS the socket lives in a folder of the user
+/// gets a security descriptor for that user; on macOS the socket lives in a folder of the user
 /// (`~/Library/Application Support`), which others cannot enter.
 pub fn bind(endpoint: &str) -> io::Result<Listener> {
     if !cfg!(windows) {
@@ -193,9 +193,12 @@ fn options(endpoint: &str) -> io::Result<ListenerOptions<'_>> {
 fn owner_only(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
     use interprocess::os::windows::local_socket::ListenerOptionsExt;
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-    // Full access for the pipe's owner (the user who started the daemon) and for SYSTEM; the
-    // default would let every user open it for reading.
-    let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)")
+    // Full access for the user who runs the daemon and for SYSTEM; the default would let every
+    // user open it for reading. The user is named by SID, not as the owner: a daemon with
+    // administrator rights creates things owned by the Administrators group, and the window,
+    // which has no such rights, could not connect.
+    let user = nb_platform_win::user_sid()?;
+    let sddl = widestring::U16CString::from_str(format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)"))
         .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
     Ok(options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?))
 }

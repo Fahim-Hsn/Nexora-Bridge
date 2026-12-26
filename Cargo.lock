@@ -232,7 +232,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fake-sender"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "nb-net",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "latency-bench"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "nb-net",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "nb-core"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "nb-net"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "crossbeam-channel",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "nb-platform"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "nb-protocol",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "nb-platform-mac"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "core-foundation",
  "core-foundation-sys",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "nb-platform-win"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "nb-platform",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "nb-protocol"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "postcard",
  "proptest",

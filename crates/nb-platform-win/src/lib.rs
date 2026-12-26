@@ -9,6 +9,7 @@ mod power;
 mod processes;
 mod screens;
 mod secrets;
+mod user;
 
 pub use capture::WinCapture;
 pub use clipboard::WinClipboard;
@@ -17,3 +18,4 @@ pub use power::WinPowerWatch;
 pub use processes::running_programs;
 pub use screens::WinScreens;
 pub use secrets::WinSecretStore;
+pub use user::user_sid;
