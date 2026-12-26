@@ -7,6 +7,7 @@
   import Diagnostics from "./pages/Diagnostics.svelte";
   import About from "./pages/About.svelte";
   import { live } from "./lib/state.svelte";
+  import { trayState } from "./lib/system";
 
   type Page = "bridge" | "devices" | "layout" | "keys" | "diag" | "about";
   const pages: { id: Page; label: string; glyph: GlyphName }[] = [
@@ -24,6 +25,9 @@
   const mac = navigator.userAgent.includes("Mac") && "__TAURI_INTERNALS__" in window;
 
   live.start();
+  $effect(() => {
+    trayState(live.link);
+  });
 
   const titles: Record<Page, string> = {
     bridge: "Nexora Bridge",

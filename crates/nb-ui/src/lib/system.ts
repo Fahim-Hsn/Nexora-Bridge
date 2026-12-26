@@ -22,3 +22,10 @@ export async function reveal(path: string): Promise<void> {
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("reveal", { path });
 }
+
+/** The tray glyph follows the link: active, connected, reconnecting, down or unpaired. */
+export async function trayState(link: string): Promise<void> {
+  if (!inTauri()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("tray_state", { link });
+}
