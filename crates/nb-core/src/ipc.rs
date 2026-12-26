@@ -106,6 +106,7 @@ pub struct Context {
     pub discover: Box<dyn Fn() -> Vec<Found> + Send + Sync>,
     /// `None`: this daemon cannot pair (no device key it may share, as on loopback).
     pub pairing: Option<Arc<Pairing>>,
+    pub diag: crate::diag::Diag,
 }
 
 /// The context the server answers from. An idle daemon replaces it once it has paired, and
@@ -412,10 +413,31 @@ fn call(
             context.link.locked.store(locked, Ordering::Relaxed);
             Ok(json!({"ok": true}))
         }
-        "diag.run" | "diag.export" => Err((
-            code::UNSUPPORTED,
-            format!("{method} is not in this build yet"),
-        )),
+        "diag.run" => {
+            let context = current.get();
+            if !context.diag.begin() {
+                return Err((code::BUSY, "the checks are running already".into()));
+            }
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let tell = |params: Value| {
+                    push(
+                        &out,
+                        json!({"jsonrpc": "2.0", "method": "diag", "params": params}),
+                    );
+                };
+                let results = crate::diag::run(&context, &tell);
+                context.diag.end(results);
+                tell(json!({"done": true}));
+            });
+            Ok(json!({"started": true}))
+        }
+        "diag.export" => {
+            let folder = param(params, "path", Value::as_str)?;
+            crate::diag::export(context, std::path::Path::new(folder))
+                .map(|file| json!({"file": file}))
+                .map_err(|e| (code::IO, format!("{folder}: {e}")))
+        }
         _ => Err((code::METHOD_NOT_FOUND, format!("unknown method {method}"))),
     }
 }
@@ -665,7 +687,7 @@ fn refresh(status: &mut Value, link: &Link) {
     };
     status["input"] = json!({
         "capture": link.outgoing.read().is_some(),
-        "last_event_ms": Value::Null,
+        "last_event_ms": link.last_input_age_ms(),
         "permission": permission,
     });
 }

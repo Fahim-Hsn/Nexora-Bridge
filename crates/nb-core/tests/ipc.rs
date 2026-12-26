@@ -148,6 +148,7 @@ fn context(
             ]
         }),
         pairing,
+        diag: Default::default(),
     }
 }
 
@@ -210,8 +211,6 @@ fn mistakes_get_the_documented_codes() {
     let mut ui = Client::connect(&d.endpoint).unwrap();
     let answer = ui.call("no.such", Value::Null).unwrap();
     assert_eq!(error_code(&answer), code::METHOD_NOT_FOUND);
-    let answer = ui.call("diag.run", Value::Null).unwrap();
-    assert_eq!(error_code(&answer), code::UNSUPPORTED);
     // This test daemon has no pairing.
     let answer = ui.call("peers.pair", json!({"addr": "127.0.0.1"})).unwrap();
     assert_eq!(error_code(&answer), code::UNSUPPORTED);
@@ -542,4 +541,87 @@ fn connected_uis_carry_on_when_an_idle_daemon_starts_linking() {
         result(ui.call("status.get", Value::Null).unwrap())["mode"],
         "link"
     );
+}
+
+#[test]
+fn diag_runs_every_check_in_order_once_at_a_time() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    assert_eq!(
+        result(ui.call("diag.run", Value::Null).unwrap()),
+        json!({"started": true})
+    );
+    let answer = ui.call("diag.run", Value::Null).unwrap();
+    assert_eq!(error_code(&answer), code::BUSY);
+    let mut finished = Vec::new();
+    loop {
+        let n = ui.wait_for("diag").unwrap()["params"].clone();
+        if n["done"] == true {
+            break;
+        }
+        if n["status"] != "running" {
+            finished.push(n);
+        }
+    }
+    let names: Vec<&str> = finished
+        .iter()
+        .map(|n| n["check"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "peer_found",
+            "connection",
+            "packet_loss",
+            "input_capture",
+            "permissions",
+            "firewall"
+        ]
+    );
+    assert_eq!(finished[0]["status"], "ok");
+    assert_eq!(finished[0]["detail"], "Mac at 192.168.0.8");
+    assert_eq!(
+        finished[1]["status"], "fail",
+        "no session in this test daemon"
+    );
+    assert_eq!(finished[2]["status"], "skipped");
+    // Free again.
+    result(ui.call("diag.run", Value::Null).unwrap());
+}
+
+#[test]
+fn diag_export_writes_one_zip_without_keys() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    std::fs::create_dir_all(d.dir.join("logs")).unwrap();
+    std::fs::write(
+        d.dir.join("logs/nexora-bridge.2026-12-26.001.log"),
+        "a log line\n",
+    )
+    .unwrap();
+    std::fs::write(d.dir.join(nb_core::config::FILE), "port = 47200\n").unwrap();
+    let out = d.dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+
+    let answer = result(ui.call("diag.export", json!({"path": out})).unwrap());
+    let file = PathBuf::from(answer["file"].as_str().unwrap());
+    assert!(file.starts_with(&out));
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("nexora-bridge-diag-") && name.ends_with(".zip"),
+        "{name}"
+    );
+    let zip = std::fs::read(&file).unwrap();
+    assert!(zip.starts_with(b"PK\x03\x04"));
+    let has = |needle: &[u8]| zip.windows(needle.len()).any(|w| w == needle);
+    assert!(has(b"logs/nexora-bridge.2026-12-26.001.log"));
+    assert!(has(b"a log line"));
+    assert!(has(b"config.toml"));
+    assert!(has(b"diag.json"));
+    assert!(!has(b"key"), "no device keys in the bundle");
+
+    let answer = ui
+        .call("diag.export", json!({"path": d.dir.join("missing")}))
+        .unwrap();
+    assert_eq!(error_code(&answer), code::IO);
 }
