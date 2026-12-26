@@ -1,7 +1,7 @@
 <script lang="ts">
   // Paired computers, computers on the LAN, and the pairing flow with the 6-digit code.
   import { live } from "../lib/state.svelte";
-  import { describe, IpcError, type Device, type Discovered, type Peer } from "../lib/ipc";
+  import { describe, IpcError, type Discovered, type PairingPeer, type Peer } from "../lib/ipc";
   import PairingCode from "../components/PairingCode.svelte";
 
   let peers = $state<Peer[]>([]);
@@ -9,13 +9,18 @@
   let searching = $state(false);
   let error = $state("");
   let manual = $state("");
+  let notice = $state("");
+
+  /** The other computer as the flow shows it: the name mDNS gave, else its address. */
+  type Who = { name: string };
+  const who = (p: PairingPeer): Who => ({ name: p.name ?? p.addrs[0] ?? "the other computer" });
 
   type Flow =
     | { step: "idle" }
     | { step: "waiting"; name: string }
-    | { step: "code"; code: string; peer: Device; until: number }
-    | { step: "answered"; code: string; peer: Device }
-    | { step: "done"; peer: Device }
+    | { step: "code"; code: string; peer: Who; until: number }
+    | { step: "answered"; code: string; peer: Who }
+    | { step: "done"; peer: Who; restart: boolean }
     | { step: "failed"; text: string };
   let flow = $state<Flow>({ step: "idle" });
 
@@ -41,9 +46,9 @@
     // `?demo=code` starts a pairing at once, for screenshots against the fake daemon.
     if (new URLSearchParams(location.search).get("demo") === "code") pair({ id: "924859db558bf4c11d2d1b32e244dcd2" }, "FAHIM");
     return d.on("pairing", (e) => {
-      if (e.stage === "code") flow = { step: "code", code: e.code, peer: e.peer, until: Date.now() + e.expires_ms };
+      if (e.stage === "code") flow = { step: "code", code: e.code, peer: who(e.peer), until: Date.now() + e.expires_ms };
       else if (e.stage === "done") {
-        flow = { step: "done", peer: e.peer };
+        flow = { step: "done", peer: who(e.peer), restart: e.restart_needed };
         refresh();
       } else flow = { step: "failed", text: describe(new IpcError(e.error)) };
     });
@@ -76,8 +81,10 @@
   }
 
   async function remove(p: Peer) {
+    error = notice = "";
     try {
-      await live.daemon!.call("peers.remove", { id: p.id });
+      const r = await live.daemon!.call("peers.remove", { id: p.id });
+      if (r.restart_needed) notice = `${p.name} is forgotten. The link stays until the daemon restarts.`;
       await refresh();
     } catch (e) {
       error = describe(e);
@@ -113,7 +120,9 @@
     {:else if flow.step === "done"}
       <PairingCode code="" linked />
       <h2>Paired with {flow.peer.name}</h2>
-      <p class="muted">From now on the two computers find each other by themselves.</p>
+      <p class="muted">
+        {flow.restart ? "Restart the daemon on both computers to link them." : "From now on the two computers find each other by themselves."}
+      </p>
       <button class="btn primary" onclick={() => (flow = { step: "idle" })}>Done</button>
     {:else if flow.step === "failed"}
       <h2>Not paired</h2>
@@ -167,6 +176,7 @@
       <input type="text" placeholder="192.168.0.100" bind:value={manual} class="mono" aria-label="Address" />
       <button class="btn" disabled={!validIp}>Pair by address</button>
     </form>
+    {#if notice}<p class="notice">{notice}</p>{/if}
     {#if error}<p class="error">{error}</p>{/if}
   </section>
 {/if}
@@ -275,6 +285,11 @@
 
   .error {
     color: var(--c-error);
+  }
+
+  .notice {
+    color: var(--c-warning);
+    font-size: var(--s-small);
   }
 
   .spinner {
