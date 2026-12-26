@@ -1,4 +1,4 @@
-//! Text on the Windows clipboard.
+//! Text and images on the Windows clipboard.
 
 use std::ptr::null_mut;
 use std::time::Duration;
@@ -12,9 +12,14 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+
+use crate::dib;
 
 const TEXT: u32 = CF_UNICODETEXT as u32;
+const BITMAP: u32 = CF_DIB as u32;
+/// Files copied in Explorer.
+const FILES: u32 = CF_HDROP as u32;
 /// Only one program can have the clipboard open, usually for a moment.
 const TRIES: u32 = 10;
 const TRY_AGAIN: Duration = Duration::from_millis(20);
@@ -24,6 +29,8 @@ pub struct WinClipboard {
     secret: [u32; 2],
     /// A DWORD; 0 keeps the content out of the clipboard history, and off the network too.
     history: u32,
+    /// The registered "PNG" format that browsers and Office use; it keeps transparency.
+    png: u32,
 }
 
 impl WinClipboard {
@@ -34,6 +41,7 @@ impl WinClipboard {
                 format("Clipboard Viewer Ignore"),
             ],
             history: format("CanIncludeInClipboardHistory"),
+            png: format("PNG"),
         }
     }
 
@@ -83,34 +91,52 @@ impl Clipboard for WinClipboard {
     }
 
     fn write_text(&mut self, text: &str) -> Result<()> {
-        let units: Vec<u16> = to_crlf(text).encode_utf16().chain([0]).collect();
-        let _open = Open::new()?;
-        // SAFETY: the clipboard is open.
-        if unsafe { EmptyClipboard() } == 0 {
-            return Err(last_error("EmptyClipboard"));
+        let bytes: Vec<u8> = to_crlf(text)
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        let open = Open::new()?;
+        open.empty()?;
+        open.set(TEXT, &bytes)
+    }
+
+    fn read_png(&mut self) -> Result<Option<Vec<u8>>> {
+        let available = |format| {
+            // SAFETY: no preconditions.
+            (unsafe { IsClipboardFormatAvailable(format) }) != 0
+        };
+        // A copied file brings its icon along; that is not what was copied.
+        if available(FILES) || !(available(self.png) || available(BITMAP)) {
+            return Ok(None);
         }
-        // SAFETY: the block has room for `units`, and is only written while locked. The
-        // clipboard owns it after a successful SetClipboardData; otherwise it is freed.
-        unsafe {
-            let block = GlobalAlloc(GMEM_MOVEABLE, size_of_val(units.as_slice()));
-            if block.is_null() {
-                return Err(last_error("GlobalAlloc"));
-            }
-            let to = GlobalLock(block).cast::<u16>();
-            if to.is_null() {
-                let error = last_error("GlobalLock");
-                GlobalFree(block);
-                return Err(error);
-            }
-            to.copy_from_nonoverlapping(units.as_ptr(), units.len());
-            GlobalUnlock(block);
-            if SetClipboardData(TEXT, block).is_null() {
-                let error = last_error("SetClipboardData");
-                GlobalFree(block);
-                return Err(error);
+        let open = Open::new()?;
+        if self.is_secret(&open) {
+            return Ok(None);
+        }
+        if let Some(png) = open.bytes(self.png) {
+            // The memory may be larger than the file; PNG ends with its IEND chunk.
+            if let Some(end) = png.windows(8).rposition(|w| w == b"IEND\xaeB`\x82") {
+                return Ok(Some(png[..end + 8].to_vec()));
             }
         }
-        Ok(())
+        let Some(bitmap) = open.bytes(BITMAP) else {
+            return Ok(None);
+        };
+        drop(open);
+        let png = dib::to_png(&bitmap);
+        if png.is_none() {
+            tracing::info!("the copied image is in a bitmap format we do not read");
+        }
+        Ok(png)
+    }
+
+    fn write_png(&mut self, png: &[u8]) -> Result<()> {
+        let bitmap = dib::from_png(png).map_err(|e| PlatformError::Os(format!("PNG: {e}")))?;
+        let open = Open::new()?;
+        open.empty()?;
+        open.set(self.png, png)?;
+        open.set(BITMAP, &bitmap)
     }
 }
 
@@ -149,6 +175,43 @@ impl Open {
             GlobalUnlock(block);
             Some(bytes)
         }
+    }
+}
+
+impl Open {
+    fn empty(&self) -> Result<()> {
+        // SAFETY: the clipboard is open.
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err(last_error("EmptyClipboard"));
+        }
+        Ok(())
+    }
+
+    /// Adds `bytes` in this format to what is on the clipboard.
+    fn set(&self, format: u32, bytes: &[u8]) -> Result<()> {
+        // SAFETY: the clipboard is open. The block has room for `bytes`, and is only written
+        // while locked. The clipboard owns it after a successful SetClipboardData; otherwise
+        // it is freed.
+        unsafe {
+            let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if block.is_null() {
+                return Err(last_error("GlobalAlloc"));
+            }
+            let to = GlobalLock(block).cast::<u8>();
+            if to.is_null() {
+                let error = last_error("GlobalLock");
+                GlobalFree(block);
+                return Err(error);
+            }
+            to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            GlobalUnlock(block);
+            if SetClipboardData(format, block).is_null() {
+                let error = last_error("SetClipboardData");
+                GlobalFree(block);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 }
 

@@ -8,7 +8,7 @@ mod pairing;
 mod quic;
 mod trust;
 
-pub use clip::{ClipEvent, ClipLink};
+pub use clip::{Clip, ClipEvent, ClipLink};
 pub use discovery::{Announcement, Discovery, Peer, SERVICE_TYPE};
 pub use identity::{DeviceId, Identity, IdentityError, KEY_NAME};
 pub use pairing::{pair, Code, PairError, Paired};

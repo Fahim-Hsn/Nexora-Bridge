@@ -3,6 +3,7 @@
 
 mod capture;
 mod clipboard;
+mod dib;
 mod injector;
 mod power;
 mod screens;
