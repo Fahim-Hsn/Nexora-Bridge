@@ -110,6 +110,9 @@ impl Sync {
                 Some(png) => Clip::Png(png),
                 None => {
                     // Nothing we sync, or secret. Looking again would give the same answer.
+                    tracing::info!(
+                        "the new clipboard holds no text or image we sync, or is private"
+                    );
                     self.synced = count;
                     return Ok(());
                 }
