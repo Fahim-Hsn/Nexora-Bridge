@@ -150,6 +150,9 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     } else {
         (None, None)
     };
+    let Some((ui, announced)) = wait_for_permission(&identity, &config, stop, ui, announced) else {
+        return Ok(());
+    };
     let target = Target::choose(ip, &Peers::load()?)?;
     let discovery = target
         .peer
@@ -223,6 +226,41 @@ fn idle(
     }
     tracing::info!("paired; starting as --link");
     Some((ui, discovery))
+}
+
+/// How often to look whether the user has granted the permission.
+const PERMISSION_LOOK: Duration = Duration::from_secs(2);
+
+/// On macOS, without Accessibility nothing can be captured or injected. Instead of failing
+/// (launchd would only start the daemon again and again), ask macOS once and wait, with the
+/// UI served so that it can say what is missing; `daemon.stop` still works. `None` if the
+/// daemon was stopped while waiting.
+fn wait_for_permission(
+    identity: &Arc<Identity>,
+    config: &Config,
+    stop: &AtomicBool,
+    ui: Option<UiServer>,
+    announced: Option<Arc<Discovery>>,
+) -> Option<(Option<UiServer>, Option<Arc<Discovery>>)> {
+    if platform::request_input() {
+        return Some((ui, announced));
+    }
+    tracing::warn!(
+        "waiting for the Accessibility permission: allow nexora-bridge-daemon in System \
+         Settings > Privacy & Security > Accessibility"
+    );
+    let announced = announced.or_else(|| announce(identity, config.port));
+    let link = Arc::new(Link::new(layout()));
+    link.permission_lost.store(1, Ordering::SeqCst);
+    let ui = serve_ui(identity, "link", config, link, announced.clone(), ui);
+    while !platform::input_allowed() {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        std::thread::sleep(PERMISSION_LOOK);
+    }
+    tracing::info!("the Accessibility permission is granted; starting");
+    Some((ui, announced))
 }
 
 /// Where the other computer is, from layout.toml.

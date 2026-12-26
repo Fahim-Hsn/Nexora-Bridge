@@ -25,6 +25,10 @@ pub use secrets::MacSecretStore;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(
+        options: core_foundation_sys::dictionary::CFDictionaryRef,
+    ) -> u8;
+    static kAXTrustedCheckOptionPrompt: core_foundation_sys::string::CFStringRef;
 }
 
 /// Has the user allowed this process (or the terminal that runs it) to control the
@@ -32,4 +36,21 @@ extern "C" {
 pub fn accessibility_granted() -> bool {
     // SAFETY: takes no arguments, has no preconditions and only reads process state.
     unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Like [`accessibility_granted`], but if it is not granted, macOS shows its own dialog that
+/// leads to System Settings and adds this program to the Accessibility list, switched off.
+/// macOS shows that dialog only once per program; later calls just answer.
+pub fn request_accessibility() -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+
+    // SAFETY: a constant of ApplicationServices, valid for the life of the process; it is
+    // only wrapped, not released (`wrap_under_get_rule` retains it).
+    let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
+    let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+    // SAFETY: `options` is a valid dictionary that lives until the call returns.
+    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0 }
 }

@@ -178,3 +178,15 @@ pub fn input_allowed() -> bool {
 pub fn input_allowed() -> bool {
     true
 }
+
+/// Like [`input_allowed`], but on macOS a missing permission also brings up macOS's own
+/// dialog (once per program) and puts this program into the Accessibility list.
+#[cfg(target_os = "macos")]
+pub fn request_input() -> bool {
+    nb_platform_mac::request_accessibility()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_input() -> bool {
+    true
+}
