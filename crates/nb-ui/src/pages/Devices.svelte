@@ -1,5 +1,6 @@
 <script lang="ts">
   // Paired computers, computers on the LAN, and the pairing flow with the 6-digit code.
+  import RestartButton from "../components/RestartButton.svelte";
   import { live } from "../lib/state.svelte";
   import { describe, IpcError, type Discovered, type PairingPeer, type Peer } from "../lib/ipc";
   import PairingCode from "../components/PairingCode.svelte";
@@ -84,7 +85,7 @@
     error = notice = "";
     try {
       const r = await live.daemon!.call("peers.remove", { id: p.id });
-      if (r.restart_needed) notice = `${p.name} is forgotten. The link stays until the daemon restarts.`;
+      if (r.restart_needed) notice = `${p.name} is forgotten. The link stays until Nexora Bridge restarts.`;
       await refresh();
     } catch (e) {
       error = describe(e);
@@ -121,8 +122,9 @@
       <PairingCode code="" linked />
       <h2>Paired with {flow.peer.name}</h2>
       <p class="muted">
-        {flow.restart ? "Restart the daemon on both computers to link them." : "From now on the two computers find each other by themselves."}
+        {flow.restart ? "Restart Nexora Bridge on both computers to link them." : "From now on the two computers find each other by themselves."}
       </p>
+      {#if flow.restart}<RestartButton done={() => (flow = { step: "idle" })} />{/if}
       <button class="btn primary" onclick={() => (flow = { step: "idle" })}>Done</button>
     {:else if flow.step === "failed"}
       <h2>Not paired</h2>
@@ -176,7 +178,10 @@
       <input type="text" placeholder="192.168.0.100" bind:value={manual} class="mono" aria-label="Address" />
       <button class="btn" disabled={!validIp}>Pair by address</button>
     </form>
-    {#if notice}<p class="notice">{notice}</p>{/if}
+    {#if notice}
+      <p class="notice">{notice}</p>
+      <RestartButton done={() => (notice = "")} />
+    {/if}
     {#if error}<p class="error">{error}</p>{/if}
   </section>
 {/if}

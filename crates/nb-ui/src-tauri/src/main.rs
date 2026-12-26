@@ -5,6 +5,7 @@
 // No console window next to the app on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod daemon;
 mod ipc;
 mod system;
 
@@ -31,6 +32,37 @@ async fn ipc_call(ipc: State<'_, Arc<Ipc>>, method: String, params: Value) -> Re
 #[tauri::command]
 fn ipc_connected(ipc: State<'_, Arc<Ipc>>) -> bool {
     ipc.connected()
+}
+
+/// Run something that waits for the daemon off the main thread.
+async fn off_main(
+    ipc: State<'_, Arc<Ipc>>,
+    what: fn(&Ipc) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let ipc = ipc.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || what(&ipc).map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+#[tauri::command]
+async fn daemon_start(ipc: State<'_, Arc<Ipc>>) -> Result<(), String> {
+    off_main(ipc, daemon::start).await
+}
+
+#[tauri::command]
+async fn daemon_restart(ipc: State<'_, Arc<Ipc>>) -> Result<(), String> {
+    off_main(ipc, daemon::restart).await
+}
+
+/// From the tray. If it fails, the window shows that nothing runs and offers the start.
+fn from_tray(app: &AppHandle, what: fn(&Ipc) -> std::io::Result<()>) {
+    let (app, ipc) = (app.clone(), app.state::<Arc<Ipc>>().inner().clone());
+    std::thread::spawn(move || {
+        if what(&ipc).is_err() {
+            show(&app);
+        }
+    });
 }
 
 /// The window tells the tray what the link looks like: active, connected, reconnecting,
@@ -122,6 +154,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             ipc_call,
             ipc_connected,
+            daemon_start,
+            daemon_restart,
             tray_state,
             run_fix,
             export_folder,
@@ -129,8 +163,11 @@ fn main() {
         ])
         .setup(move |app| {
             let open = MenuItem::with_id(app, "open", "Open Nexora Bridge", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let quit = MenuItem::with_id(app, "quit", "Quit this window", true, None::<&str>)?;
+            let restart =
+                MenuItem::with_id(app, "restart", "Restart the bridge", true, None::<&str>)?;
+            let stop = MenuItem::with_id(app, "stop", "Stop the bridge", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &restart, &stop, &quit])?;
             let tray = TrayIconBuilder::with_id(TRAY)
                 .icon_templated(tray_icon("down"))
                 .tooltip(tooltip("down"))
@@ -138,6 +175,8 @@ fn main() {
                 .show_menu_on_left_click(cfg!(target_os = "macos"))
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show(app),
+                    "restart" => from_tray(app, daemon::restart),
+                    "stop" => from_tray(app, daemon::stop),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -155,6 +194,7 @@ fn main() {
 
             let handle = app.handle().clone();
             let notify = handle.clone();
+            let starter = ipc.clone();
             ipc.run(
                 move |method, params| {
                     let _ =
@@ -165,6 +205,11 @@ fn main() {
                     if !up {
                         set_tray(&tray, "down");
                     }
+                },
+                // On a thread of its own: this one has to go on and connect to it. If it
+                // fails, the window offers a button, which shows the reason.
+                move || {
+                    std::thread::spawn(move || daemon::start(&starter));
                 },
             );
             Ok(())

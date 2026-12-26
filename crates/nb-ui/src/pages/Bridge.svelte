@@ -1,6 +1,7 @@
 <script lang="ts">
   import BridgeView from "../components/BridgeView.svelte";
   import HeartbeatStrip from "../components/HeartbeatStrip.svelte";
+  import RestartButton from "../components/RestartButton.svelte";
   import StateDot from "../components/StateDot.svelte";
   import { live } from "../lib/state.svelte";
   import { describe, type Direction } from "../lib/ipc";
@@ -37,7 +38,7 @@
       case "unpaired":
         return "Not paired yet";
       default:
-        return live.up ? `${s?.peer?.name ?? "The other computer"} is not there` : "The daemon is not running";
+        return live.up ? `${s?.peer?.name ?? "The other computer"} is not there` : "Nexora Bridge is not running";
     }
   });
 
@@ -101,7 +102,8 @@
   </section>
 {:else if !live.up}
   <section class="pad">
-    <p class="lead">Start <span class="mono">nexora-bridge-daemon</span> on this computer. This window connects as soon as it runs.</p>
+    <p class="lead">The part that shares the mouse and keyboard is not running on this computer.</p>
+    <RestartButton start />
   </section>
 {:else if s}
   <section class="pad grid">
