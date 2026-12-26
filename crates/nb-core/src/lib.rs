@@ -85,6 +85,7 @@ impl Link {
     pub(crate) fn input_seen(&self) {
         self.last_input
             .store(status::uptime_ms() + 1, Ordering::Relaxed);
+        self.outgoing.count_event();
     }
 
     /// Milliseconds since the last captured input event.

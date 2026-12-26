@@ -40,6 +40,8 @@ const SOCKET: &str = "nb.sock";
 const LOOK: Duration = Duration::from_millis(100);
 /// Round trips are pushed at most this often.
 const RTT_EVERY: Duration = Duration::from_millis(500);
+/// How often `activity` is pushed while a direction is active.
+const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
 /// Lines waiting for a slow UI. A UI that falls this far behind is cut off.
 const QUEUE: usize = 256;
 
@@ -608,12 +610,33 @@ fn push_status(current: &Current, subscribed: &AtomicBool, out: &Sender<String>)
     let mut rtt_samples = snapshot.link.outgoing.read().map(|v| v.rtt_samples);
     let mut rtt_pushed: Option<Instant> = None;
     let mut clips_seen = snapshot.link.clip.count();
+    let mut counted = (Instant::now(), events(&snapshot.link));
     while subscribed.load(Ordering::Relaxed) {
         let newer = current.get();
         if !Arc::ptr_eq(&newer, &context) {
             context = newer;
             snapshot = context.snapshot();
             clips_seen = snapshot.link.clip.count();
+            counted = (Instant::now(), events(&snapshot.link));
+        }
+        if counted.0.elapsed() >= ACTIVITY_EVERY {
+            let now = events(&snapshot.link);
+            let secs = counted.0.elapsed().as_secs_f64();
+            let link = &snapshot.link;
+            for (dir, side, before, after) in [
+                ("outgoing", &link.outgoing, counted.1[0], now[0]),
+                ("incoming", &link.incoming, counted.1[1], now[1]),
+            ] {
+                if side.read().is_some_and(|v| v.state == State::Active) {
+                    let per_s = ((after - before) as f64 / secs).round() as u64;
+                    let params = json!({"dir": dir, "events_per_s": per_s});
+                    let n = json!({"jsonrpc": "2.0", "method": "activity", "params": params});
+                    if !push(out, n) {
+                        return;
+                    }
+                }
+            }
+            counted = (Instant::now(), now);
         }
         // The pause shows in `status`; the snapshot does not see it change.
         snapshot.status["clipboard"]["enabled"] =
@@ -823,6 +846,11 @@ fn remove(params: &Value, context: &Context) -> Answer {
     }
     // The running connections end at the next restart (hot reload comes in v1.0).
     Ok(json!({"removed": removed, "restart_needed": removed && context.mode != "idle"}))
+}
+
+/// Input events so far, outgoing and incoming.
+fn events(link: &Link) -> [u64; 2] {
+    [link.outgoing.events(), link.incoming.events()]
 }
 
 fn crossed(c: &crate::clipboard::Crossed) -> Value {

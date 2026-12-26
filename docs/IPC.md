@@ -87,7 +87,7 @@ No params. Result: `{"subscribed": true}`, then on the same connection:
 
 - `{"method": "status", "params": <same object as status.get>}` once at once, then whenever a field other than `since_ms`, `rtt_us` or `last_event_ms` changes.
 - `{"method": "rtt", "params": {"t_ms": <ms since the daemon started>, "rtt_us": 2400}}` for each heartbeat answer of the outgoing direction, at most one every 500 ms. The UI keeps the last 60 s for the heartbeat strip and computes p50/p99 itself.
-- `{"method": "activity", "params": {"dir": "outgoing" | "incoming", "events_per_s": 140}}` once a second while a direction is `active`, for the speed of the particles. Only counts; never which keys. Not sent yet in v0.6.
+- `{"method": "activity", "params": {"dir": "outgoing" | "incoming", "events_per_s": 140}}` once a second while a direction is `active`, for the speed of the particles. Only counts; never which keys. Outgoing counts every captured event, incoming every input message from the peer.
 - `{"method": "clipboard", "params": {"dir": "sent" | "received", "kind": "text" | "image", "bytes": 1277, "t_ms": <unix ms>}}` each time a clipboard content crosses, as the log's "clipboard sent" and "clipboard received". Never the content.
 
 `status.unsubscribe` stops them all. Closing the connection does too.

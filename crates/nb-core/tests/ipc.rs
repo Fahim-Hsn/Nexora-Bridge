@@ -690,3 +690,37 @@ fn the_clipboard_pauses_at_once_and_reports_what_crossed() {
     let answer = ui.call("clipboard.set", json!({})).unwrap();
     assert_eq!(error_code(&answer), code::INVALID_PARAMS);
 }
+
+#[test]
+fn activity_counts_events_once_a_second_while_active() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    let mut session = Session::new("outgoing", Instant::now()).shown_in(d.link.outgoing.clone());
+    session.connected(Instant::now(), "test");
+    result(ui.call("status.subscribe", Value::Null).unwrap());
+    ui.wait_for("status").unwrap();
+    session.activate(Instant::now(), "test");
+    let started = Instant::now();
+    let pusher = {
+        let link = d.link.clone();
+        std::thread::spawn(move || {
+            while started.elapsed() < Duration::from_millis(2500) {
+                for _ in 0..10 {
+                    link.outgoing.count_event();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let a = ui.wait_for("activity").unwrap();
+    let b = ui.wait_for("activity").unwrap();
+    pusher.join().unwrap();
+    assert_eq!(a["params"]["dir"], "outgoing");
+    // About 100 a second; generous for slow test machines.
+    let rate = b["params"]["events_per_s"].as_u64().unwrap();
+    assert!((40..=150).contains(&rate), "{b}");
+    assert!(ui
+        .notifications
+        .iter()
+        .all(|n| n["method"] != "activity" || n["params"]["dir"] == "outgoing"));
+}
