@@ -30,6 +30,8 @@ export interface Status {
   device: Device;
   mode: Mode;
   peer: Peer | null;
+  /** Other mouse and keyboard sharing programs that run on this computer. */
+  other_kvm: string[];
   outgoing: Direction | null;
   incoming: Direction | null;
   controlled: boolean;
@@ -88,6 +90,7 @@ export type DiagCheck =
   | "connection"
   | "packet_loss"
   | "input_capture"
+  | "other_kvm"
   | "permissions"
   | "firewall";
 export type DiagStatus = "running" | "ok" | "warn" | "fail" | "skipped";

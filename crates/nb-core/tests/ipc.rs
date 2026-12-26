@@ -148,6 +148,7 @@ fn context(
             ]
         }),
         pairing,
+        other_kvm: Box::new(|| Some(vec!["Barrier"])),
         diag: Default::default(),
     }
 }
@@ -590,6 +591,7 @@ fn diag_runs_every_check_in_order_once_at_a_time() {
             "connection",
             "packet_loss",
             "input_capture",
+            "other_kvm",
             "permissions",
             "firewall"
         ]
@@ -603,6 +605,9 @@ fn diag_runs_every_check_in_order_once_at_a_time() {
         "{detail}"
     );
     assert_eq!(finished[2]["status"], "skipped");
+    assert_eq!(finished[4]["status"], "warn");
+    let detail = finished[4]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("Barrier is running"), "{detail}");
     beating.store(false, Ordering::Relaxed);
     heart.join().unwrap();
     // Free again.

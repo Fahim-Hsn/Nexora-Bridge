@@ -2,6 +2,7 @@
 // part of the app build (see `connect` in ipc.ts).
 //
 // `?scene=` picks the state: active (default), connected, reconnecting, disconnected, idle.
+// `?kvm` pretends that Barrier is running.
 
 import type { Config, DiagCheck, Direction, Layout, Peer, Status, Transport } from "./ipc";
 
@@ -24,6 +25,7 @@ function noise(seed: number): number {
 
 export function fakeTransport(): Transport {
   const s = scene();
+  const params = new URLSearchParams(location.search);
   const started = Date.now() - 60_000;
   const notify: ((method: string, params: unknown) => void)[] = [];
   const push = (method: string, params: unknown) => notify.forEach((h) => h(method, params));
@@ -55,6 +57,7 @@ export function fakeTransport(): Transport {
       device: MAC,
       mode: peer ? "link" : "idle",
       peer,
+      other_kvm: params.has("kvm") ? ["Barrier"] : [],
       outgoing: peer ? dir(outState, true) : null,
       incoming: peer ? dir(inState, false) : null,
       controlled: false,
@@ -85,6 +88,9 @@ export function fakeTransport(): Transport {
       ["connection", "Measuring", "ok", "p50 2.4 ms · p95 3.1 ms · p99 6.2 ms"],
       ["packet_loss", "Counting", "ok", "0 of 120 lost"],
       ["input_capture", "Waiting for input", "ok", "last event 12 ms ago"],
+      params.has("kvm")
+        ? ["other_kvm", "Looking", "warn", "Barrier is running and can disturb the mouse at the edge: quit it"]
+        : ["other_kvm", "Looking", "ok", "none is running"],
       ["permissions", "Asking macOS", "fail", "Input Monitoring is off for this app", "open_input_monitoring_settings"],
       ["firewall", "", "skipped", "Windows only"],
     ];

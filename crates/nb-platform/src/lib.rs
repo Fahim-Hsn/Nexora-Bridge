@@ -2,10 +2,12 @@
 //! (`nb-platform-win`, `nb-platform-mac`). See docs/ARCHITECTURE.md, "Platform layer".
 
 mod keyset;
+mod kvm;
 mod outbox;
 
 use crossbeam_channel::Sender;
 pub use keyset::KeySet;
+pub use kvm::other_kvm;
 pub use nb_protocol::Button;
 pub use outbox::{Outbox, Sent};
 
