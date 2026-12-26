@@ -161,7 +161,7 @@ export function fakeTransport(): Transport {
     "layout.get": layout,
     "layout.set": ({ peer_side }: { peer_side: "left" | "right" }) => {
       peerSide = peer_side;
-      return { ok: true };
+      return { ok: true, restart_needed: true };
     },
     "config.get": () => config,
     "config.set": (p: Partial<Config>) => {

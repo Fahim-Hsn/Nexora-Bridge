@@ -114,7 +114,7 @@ export interface Calls {
   "peers.cancel": [undefined, { ok: boolean }];
   "peers.remove": [{ id: string }, { removed: boolean }];
   "layout.get": [undefined, Layout];
-  "layout.set": [{ peer_side: "left" | "right" }, { ok: boolean }];
+  "layout.set": [{ peer_side: "left" | "right" }, { ok: boolean; restart_needed: boolean }];
   "config.get": [undefined, Config];
   "config.set": [Partial<Config>, { ok: boolean; restart_needed: string[] }];
   "diag.run": [undefined, { started: boolean }];
