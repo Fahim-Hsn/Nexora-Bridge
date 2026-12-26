@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use nb_net::{QuicSender, Replies};
-use nb_platform::{InputCapture, RawEvent};
+use nb_platform::{InputCapture, RawEvent, ScreenInfo};
 use nb_protocol::Msg;
 
 use crate::clipboard::Leaving;
-use crate::layout::NORM_MAX;
+use crate::layout::{Edge, NORM_MAX};
 use crate::router::{Action, ReturnReason, Router};
 use crate::session::Session;
-use crate::{Link, Seen, HEARTBEAT, PEER_TIMEOUT};
+use crate::status::Direction;
+use crate::{Link, Seen, Switch, HEARTBEAT, PEER_TIMEOUT};
 
 /// Time between pings until the peer answers.
 const FIRST_PING: Duration = Duration::from_millis(100);
@@ -26,30 +27,48 @@ pub const CHANNEL_CAPACITY: usize = 1024;
 pub fn run(
     net: &mut QuicSender,
     capture: &dyn InputCapture,
+    screens: &dyn ScreenInfo,
     events: &Receiver<RawEvent>,
     router: &mut Router,
     link: &Link,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let start = Instant::now();
-    let heartbeat = Heartbeat::spawn(net.replies(Duration::from_millis(250))?, start);
+    let heartbeat = Heartbeat::spawn(
+        net.replies(Duration::from_millis(250))?,
+        start,
+        link.outgoing.clone(),
+    );
     let mut next_ping = start;
     let mut was_alive = false;
-    let mut session = Session::new("outgoing", start);
+    let mut session = Session::new("outgoing", start).shown_in(link.outgoing.clone());
     let mut dialed = Seen::new(&link.peer_dialed);
     let mut suspends = Seen::new(&link.suspends);
     let mut resumes = Seen::new(&link.resumes);
     let mut permission_lost = Seen::new(&link.permission_lost);
+    let mut layout = link.layout.get();
+    router.set_edge(Edge::of(&screens.displays(), layout));
 
     let result = loop {
         let now = Instant::now();
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
+        // The pings wake this loop soon enough for this too.
+        let current = link.layout.get();
+        if current != layout {
+            layout = current;
+            router.set_edge(Edge::of(&screens.displays(), layout));
+            // Tell the peer now.
+            next_ping = now;
+        }
         if now >= next_ping {
             let t = now.duration_since(start).as_micros() as u64;
             // Errors mean "nobody is listening"; the missing pong says the same.
             let _ = net.send(&Msg::Ping { t });
+            // Every time, so that nobody has to keep track of what a reconnected or restarted
+            // peer knows. It is a few bytes, and hearing the same again changes nothing.
+            let _ = net.send(&layout.msg());
             // While the peer is away the first ping after a reconnect should not wait. Without
             // a connection nothing is sent.
             next_ping = now + if was_alive { HEARTBEAT } else { FIRST_PING };
@@ -94,8 +113,8 @@ pub fn run(
         }
         session.tick(now);
 
-        if let Some((y, seq)) = heartbeat.take_peer_edge() {
-            router.peer_edge(y, seq, &mut |a| perform(a, net, capture, link));
+        if let Some((at, seq)) = heartbeat.take_peer_edge() {
+            router.peer_edge(at, seq, &mut |a| perform(a, net, capture, link));
         }
 
         if heartbeat.take_peer_restarted() {
@@ -104,11 +123,20 @@ pub fn run(
         router.set_controlled(link.controlled.load(Ordering::SeqCst), &mut |a| {
             perform(a, net, capture, link);
         });
+        router.set_locked(link.locked.load(Ordering::Relaxed));
+        match link.take_switch() {
+            Switch::ToPeer => router.switch_to_peer(&mut |a| perform(a, net, capture, link)),
+            Switch::ToLocal => router.return_home(ReturnReason::Requested, &mut |a| {
+                perform(a, net, capture, link)
+            }),
+            Switch::None => {}
+        }
 
         follow(&mut session, router, link, now);
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
         match events.recv_deadline(wake) {
             Ok(event) => {
+                link.input_seen();
                 let out = &mut |a| perform(a, net, capture, link);
                 // May have changed during the wait.
                 router.set_controlled(link.controlled.load(Ordering::SeqCst), out);
@@ -136,7 +164,8 @@ fn follow(session: &mut Session, router: &Router, link: &Link, now: Instant) {
         return;
     }
     if router.is_remote() {
-        session.activate(now, "the cursor crossed the edge");
+        // By the edge or by control.switch from the UI.
+        session.activate(now, "control went to the peer");
         link.leaving(Leaving::ToPeer);
     } else if let Some(reason) = router.last_return() {
         session.deactivate(now, format_args!("{reason:?}"));
@@ -164,8 +193,8 @@ struct Shared {
     /// Microseconds after `start` of the last pong, 0 = none yet.
     last_pong: AtomicU64,
     rtt: AtomicU64,
-    /// The last `Enter` from the peer: `seq` in the upper half, `y` in the lower. 0 = none,
-    /// because `seq` starts at 1. The main loop picks it up at the next mouse movement; the
+    /// The last `Enter` from the peer: `seq` in the upper half, `x` and `y` with 16 bits each in
+    /// the lower. 0 = none, because `seq` starts at 1. The main loop picks it up at the next mouse movement; the
     /// user is moving the mouse when this happens.
     peer_edge: AtomicU64,
     /// The peer does not know that it is controlled.
@@ -174,7 +203,8 @@ struct Shared {
 }
 
 impl Heartbeat {
-    fn spawn(replies: Replies, start: Instant) -> Self {
+    /// Round trips also go to `shown`, for the UI.
+    fn spawn(replies: Replies, start: Instant, shown: Arc<Direction>) -> Self {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         std::thread::spawn(move || {
@@ -183,11 +213,14 @@ impl Heartbeat {
                 match replies.recv() {
                     Some(Msg::Pong { t }) => {
                         let now = start.elapsed().as_micros() as u64;
-                        s.rtt.store(now.saturating_sub(t), Ordering::Relaxed);
+                        let rtt = now.saturating_sub(t);
+                        s.rtt.store(rtt, Ordering::Relaxed);
+                        shown.set_rtt_us(rtt.max(1));
                         s.last_pong.store(now.max(1), Ordering::Relaxed);
                     }
-                    Some(Msg::Enter { y, seq, .. }) => {
-                        let value = u64::from(seq) << 32 | u64::from(y.clamp(0, NORM_MAX) as u32);
+                    Some(Msg::Enter { x, y, seq, .. }) => {
+                        let bits = |v: i32| v.clamp(0, NORM_MAX) as u64;
+                        let value = u64::from(seq) << 32 | bits(x) << 16 | bits(y);
                         s.peer_edge.store(value, Ordering::Relaxed);
                     }
                     Some(Msg::Leave { seq: 0 }) => s.peer_restarted.store(true, Ordering::Relaxed),
@@ -217,9 +250,10 @@ impl Heartbeat {
         now.duration_since(self.start).saturating_sub(last)
     }
 
-    fn take_peer_edge(&self) -> Option<(i32, u32)> {
+    fn take_peer_edge(&self) -> Option<((i32, i32), u32)> {
         let value = self.shared.peer_edge.swap(0, Ordering::Relaxed);
-        (value != 0).then_some((value as u32 as i32, (value >> 32) as u32))
+        let bits = |v: u64| i32::from(v as u16);
+        (value != 0).then_some(((bits(value >> 16), bits(value)), (value >> 32) as u32))
     }
 
     fn take_peer_restarted(&self) -> bool {

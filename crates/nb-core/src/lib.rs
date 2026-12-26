@@ -2,24 +2,29 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod diag;
 pub mod held;
+pub mod ipc;
 pub mod layout;
 pub mod logs;
+pub mod pairing;
 pub mod peers;
 pub mod receiver;
 pub mod router;
 pub mod sender;
 pub mod session;
+pub mod status;
 pub mod target;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use nb_platform::PowerEvent;
 
 use crate::clipboard::Leaving;
+use crate::layout::{Layout, SharedLayout};
 
 /// How often the sending side pings.
 pub const HEARTBEAT: Duration = Duration::from_millis(500);
@@ -44,14 +49,82 @@ pub struct Link {
     pub permission_lost: AtomicU32,
     /// Set when the clipboard is synced.
     pub clipboard: OnceLock<Sender<Leaving>>,
+    /// Where the peer is. The UI and the peer change it, the router and the receiver follow.
+    pub layout: SharedLayout,
+    /// What the UI sees of each direction.
+    pub outgoing: Arc<status::Direction>,
+    pub incoming: Arc<status::Direction>,
+    /// The UI locked the cursor to this machine.
+    pub locked: AtomicBool,
+    /// A switch the UI asked for and the router has not done yet: one of [`Switch`].
+    pub switch: AtomicU8,
+    /// [`status::uptime_ms`] + 1 at the last captured input event; 0: none yet.
+    pub last_input: AtomicU64,
+    /// What crossed on the clipboard, and the pause from the UI.
+    pub clip: Arc<clipboard::Activity>,
+}
+
+/// What the UI can ask the router for, see [`Link::switch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Switch {
+    None = 0,
+    ToPeer = 1,
+    ToLocal = 2,
+}
+
+impl Switch {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ToPeer,
+            2 => Self::ToLocal,
+            _ => Self::None,
+        }
+    }
 }
 
 impl Link {
+    pub fn new(layout: impl Into<Layout>) -> Self {
+        Self {
+            layout: SharedLayout::new(layout.into()),
+            ..Self::default()
+        }
+    }
+
+    /// On the input path: one atomic store.
+    pub(crate) fn input_seen(&self) {
+        self.last_input
+            .store(status::uptime_ms() + 1, Ordering::Relaxed);
+        self.outgoing.count_event();
+    }
+
+    /// Milliseconds since the last captured input event.
+    pub fn last_input_age_ms(&self) -> Option<u64> {
+        match self.last_input.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(status::uptime_ms().saturating_sub(at - 1)),
+        }
+    }
+
     /// Control leaves this computer, and its clipboard goes along. Never waits.
     pub(crate) fn leaving(&self, way: Leaving) {
         if let Some(clipboard) = self.clipboard.get() {
             let _ = clipboard.try_send(way);
         }
+    }
+
+    /// Ask the router for a switch. Control comes home at once if the peer controls this
+    /// machine; that half works without a router too.
+    pub fn request(&self, switch: Switch) {
+        if switch == Switch::ToLocal && self.controlled.load(Ordering::SeqCst) {
+            self.hand_back.store(true, Ordering::SeqCst);
+        }
+        self.switch.store(switch as u8, Ordering::SeqCst);
+    }
+
+    /// The switch asked for since the last call.
+    pub fn take_switch(&self) -> Switch {
+        Switch::from_u8(self.switch.swap(0, Ordering::SeqCst))
     }
 
     /// For the platform's power notifications. Only counts, so it never blocks.

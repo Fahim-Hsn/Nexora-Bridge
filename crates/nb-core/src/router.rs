@@ -43,6 +43,8 @@ pub enum ReturnReason {
     Suspend,
     /// The OS took away the permission to capture input, so the grab may no longer work.
     PermissionLost,
+    /// The user asked for it in the UI.
+    Requested,
 }
 
 /// Receives the router's actions, in order.
@@ -72,6 +74,8 @@ pub struct Router {
     returned: Option<ReturnReason>,
     /// No switch before this, see [`REFUSED_HOLD`].
     hold_until: Option<Instant>,
+    /// The user locked the cursor to this machine; the return hotkeys still work.
+    locked: bool,
 }
 
 impl Router {
@@ -92,7 +96,36 @@ impl Router {
             switch_seq: 0,
             returned: None,
             hold_until: None,
+            locked: false,
         }
+    }
+
+    /// The other computer was moved in the layout.
+    pub fn set_edge(&mut self, edge: Option<Edge>) {
+        self.edge = edge;
+    }
+
+    /// While locked, the cursor does not cross the edge.
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+    }
+
+    /// Hand control to the peer without crossing the edge, as the UI asks. The cursor enters
+    /// in the middle of the edge if this machine's cursor is not known. Ends a visit of the peer
+    /// instead if it controls this machine, as pushing against the edge does.
+    pub fn switch_to_peer(&mut self, out: Out) {
+        let Some(edge) = self.edge else {
+            return;
+        };
+        if self.remote || !self.peer_alive || self.held.any_button() {
+            return;
+        }
+        if self.controlled {
+            out(Action::HandBack);
+            return;
+        }
+        let pos = self.cursor.map_or(edge.middle(), |c| edge.to_peer(c));
+        self.enter(edge, pos, out);
     }
 
     /// Is the peer being controlled right now?
@@ -131,7 +164,7 @@ impl Router {
                 self.pending.1 = self.pending.1.saturating_add(dy);
                 self.tick(now, out);
             }
-            RawEvent::MouseDelta { dx, .. } => self.maybe_switch(dx, now, out),
+            RawEvent::MouseDelta { dx, dy } => self.maybe_switch((dx, dy), now, out),
             RawEvent::Button { btn, down } => {
                 self.held.set_button(btn, down);
                 if self.remote {
@@ -171,14 +204,14 @@ impl Router {
         self.last_motion.map(|t| t + COALESCE)
     }
 
-    /// The user pushed the cursor over the peer's edge towards this machine, at the
-    /// normalized height `y`. `seq` is the one of our `Enter`; an old one is ignored.
-    pub fn peer_edge(&mut self, y: i32, seq: u32, out: Out) {
+    /// The user pushed the cursor over the peer's edge towards this machine; `at` is `x` and `y`
+    /// of its `Enter`. `seq` is the one of our `Enter`; an old one is ignored.
+    pub fn peer_edge(&mut self, at: (i32, i32), seq: u32, out: Out) {
         if !self.remote || seq != self.switch_seq || self.held.any_button() {
             return;
         }
         if let Some(edge) = self.edge {
-            let (x, y) = edge.point(y, RETURN_INSET);
+            let (x, y) = edge.point(edge.entered_at(at), RETURN_INSET);
             out(Action::MoveCursor(x, y));
         }
         self.return_home(ReturnReason::PeerEdge, out);
@@ -212,15 +245,15 @@ impl Router {
         self.return_home(ReturnReason::PeerRestarted, out);
     }
 
-    fn maybe_switch(&mut self, dx: i32, now: Instant, out: Out) {
+    fn maybe_switch(&mut self, delta: (i32, i32), now: Instant, out: Out) {
         let (Some(edge), Some(cursor)) = (self.edge, self.cursor) else {
             return;
         };
-        if self.hold_until.is_some_and(|t| now < t) {
+        if self.locked || self.hold_until.is_some_and(|t| now < t) {
             return;
         }
         // A held button means a drag is going on.
-        if edge.outward(dx) <= 0
+        if edge.outward(delta) <= 0
             || !self.peer_alive
             || self.held.any_button()
             || !edge.touches(cursor)
@@ -231,14 +264,20 @@ impl Router {
             out(Action::HandBack);
             return;
         }
+        self.enter(edge, edge.to_peer(cursor), out);
+    }
+
+    /// Control goes to the peer, entering at a position on its edge.
+    fn enter(&mut self, edge: Edge, pos: i32, out: Out) {
+        let (x, y) = edge.enter_at(pos);
         self.remote = true;
         self.pending = (0, 0);
         self.last_motion = None;
         self.switch_seq += 1;
         out(Action::Grab(true));
         out(Action::Send(Msg::Enter {
-            x: edge.peer_x(),
-            y: edge.normalize_y(cursor.1),
+            x,
+            y,
             mods: 0,
             seq: self.switch_seq,
         }));
@@ -377,6 +416,82 @@ mod tests {
                 })
             ]
         );
+    }
+
+    #[test]
+    fn a_peer_above_is_reached_only_where_it_is() {
+        let mut r = Rig::new();
+        let above = crate::layout::Layout {
+            peer_side: Side::Top,
+            shift: 500,
+            rev: 1,
+        };
+        r.router
+            .set_edge(Edge::of(&[display(0, 0, 1920, 1080)], above));
+        r.send(RawEvent::MousePos { x: 0, y: 0 });
+        assert_eq!(r.delta(-5, 0), [], "the old edge");
+        assert_eq!(r.delta(0, -5), [], "the peer is further right");
+        r.send(RawEvent::MousePos { x: 1919, y: 0 });
+        assert_eq!(r.delta(5, 5), []);
+        let actions = r.delta(5, -1);
+        let Some(Action::Send(Msg::Enter { x, y, .. })) = actions.last() else {
+            panic!("{actions:?}");
+        };
+        assert_eq!((*x, *y), (NORM_MAX - NORM_MAX / 2, NORM_MAX));
+        // Back over the bottom edge of the peer, in the middle of ours.
+        let mut back = Vec::new();
+        r.router
+            .peer_edge((NORM_MAX / 2, 0), 1, &mut |a| back.push(a));
+        assert_eq!(back[0], Action::MoveCursor(959, RETURN_INSET));
+    }
+
+    #[test]
+    fn a_locked_cursor_stays_but_the_hotkey_still_returns() {
+        let mut r = Rig::new();
+        r.router.set_locked(true);
+        r.send(RawEvent::MousePos { x: 0, y: 10 });
+        assert_eq!(r.delta(-5, 0), []);
+        r.router.set_locked(false);
+        assert!(r.delta(-5, 0).contains(&Action::Grab(true)));
+        // Locking while remote does not trap the user over there.
+        r.router.set_locked(true);
+        r.key(HID_LEFT_CTRL, true);
+        r.key(0xE2, true);
+        assert_eq!(r.key(HID_HOME, true), home_actions());
+    }
+
+    #[test]
+    fn the_ui_can_switch_without_the_edge() {
+        let mut r = Rig::new();
+        let mut actions = Vec::new();
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        let enter = Action::Send(Msg::Enter {
+            x: NORM_MAX,
+            y: NORM_MAX / 2,
+            mods: 0,
+            seq: 1,
+        });
+        assert_eq!(actions, [Action::Grab(true), enter], "middle of the edge");
+        assert!(r.router.is_remote());
+        actions.clear();
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        assert_eq!(actions, [], "already there");
+        r.router
+            .return_home(ReturnReason::Requested, &mut |a| actions.push(a));
+        assert_eq!(actions, home_actions());
+        assert_eq!(r.router.last_return(), Some(ReturnReason::Requested));
+
+        // While the peer controls this machine, asking ends that visit instead.
+        actions.clear();
+        r.router.set_controlled(true, &mut |_| {});
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        assert_eq!(actions, [Action::HandBack]);
+        // And never to a peer that does not answer.
+        actions.clear();
+        r.router.set_controlled(false, &mut |_| {});
+        r.router.set_peer_alive(false, &mut |_| {});
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        assert_eq!(actions, []);
     }
 
     #[test]
@@ -519,7 +634,7 @@ mod tests {
         let mut r = Rig::remote();
         let mut edge = |seq| {
             let mut v = Vec::new();
-            r.router.peer_edge(NORM_MAX, seq, &mut |a| v.push(a));
+            r.router.peer_edge((0, NORM_MAX), seq, &mut |a| v.push(a));
             v
         };
         assert_eq!(edge(0), [], "from an earlier switch");

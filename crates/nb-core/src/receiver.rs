@@ -13,7 +13,7 @@ use nb_protocol::Msg;
 use crate::clipboard::Leaving;
 use crate::config::Remap;
 use crate::held::{Held, KEY_LIMIT};
-use crate::layout::{Edge, Side};
+use crate::layout::{Edge, Layout};
 use crate::session::Session;
 use crate::{Link, Seen, PEER_TIMEOUT};
 
@@ -32,12 +32,36 @@ const STRAY_LIMIT: u32 = 20;
 /// How often the screens are looked at again while this machine is controlled. A closed lid
 /// takes the built-in display away, and another display may take its place.
 const SCREEN_CHECK: Duration = Duration::from_secs(1);
+/// How often the motion summary is logged at debug level while this machine is controlled.
+const MOTION_REPORT: Duration = Duration::from_secs(1);
+
+/// What arrived as motion since the last report: enough to tell a stuck cursor from odd
+/// deltas, without logging every event.
+#[derive(Default)]
+struct MotionStats {
+    n: u32,
+    sum: (i64, i64),
+    min: (i32, i32),
+    max: (i32, i32),
+    since: Option<Instant>,
+}
+
+impl MotionStats {
+    fn add(&mut self, dx: i32, dy: i32) {
+        if self.n == 0 {
+            (self.min, self.max) = ((dx, dy), (dx, dy));
+        }
+        self.n += 1;
+        self.sum = (self.sum.0 + i64::from(dx), self.sum.1 + i64::from(dy));
+        self.min = (self.min.0.min(dx), self.min.1.min(dy));
+        self.max = (self.max.0.max(dx), self.max.1.max(dy));
+    }
+}
 
 pub struct Receiver<I, S> {
     injector: I,
     screens: S,
     held: Held,
-    side: Side,
     remap: Remap,
     /// While this machine is controlled: the `seq` of the `Enter`, and the edge to leave by.
     control: Option<(u32, Edge)>,
@@ -56,33 +80,46 @@ pub struct Receiver<I, S> {
     screens_checked: Option<Instant>,
     /// Control was refused because no screen is on; logged once until a screen is back.
     no_screen: bool,
+    motion: MotionStats,
 }
 
 impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
-    /// `side` is where the controlling machine is. `held` is shared so that a panic hook can
+    /// `layout` is where the controlling machine is. `held` is shared so that a panic hook can
     /// release the buttons too.
-    pub fn new(injector: I, screens: S, held: Held, side: Side, remap: Remap) -> Self {
+    pub fn new(
+        injector: I,
+        screens: S,
+        held: Held,
+        layout: impl Into<Layout>,
+        remap: Remap,
+    ) -> Self {
+        let link = Arc::new(Link::new(layout));
         Self {
             injector,
             screens,
             held,
-            side,
             remap,
             control: None,
             push: 0,
             strays: Some(0),
-            link: Arc::default(),
+            link: link.clone(),
             last_heard: None,
-            session: Session::new("incoming", Instant::now()),
+            session: Session::new("incoming", Instant::now()).shown_in(link.incoming.clone()),
             inject_failed: false,
             screens_checked: None,
             no_screen: false,
+            motion: MotionStats::default(),
         }
     }
 
     /// For the router of the same daemon.
     pub fn link(&self) -> Arc<Link> {
         self.link.clone()
+    }
+
+    /// The edge that touches the controlling machine. Listing displays allocates.
+    fn edge(&self) -> Option<Edge> {
+        Edge::of(&self.screens.displays(), self.link.layout.get())
     }
 
     fn set_control(&mut self, control: Option<(u32, Edge)>) {
@@ -111,11 +148,18 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         if self.last_heard.replace(now).is_none() {
             self.session.connected(now, "the peer answers");
         }
+        if matches!(
+            msg,
+            Msg::Motion { .. } | Msg::Scroll { .. } | Msg::Button { .. } | Msg::Key { .. }
+        ) {
+            self.link.incoming.count_event();
+        }
         let result = match *msg {
             Msg::Motion { dx, dy, .. } => {
                 let before = self.injector.cursor_pos();
                 let result = self.injector.mouse_move_rel(dx.into(), dy.into());
-                reply = self.pushed_over_the_edge(before, dx.into());
+                self.motion.add(dx.into(), dy.into());
+                reply = self.pushed_over_the_edge(before, (dx.into(), dy.into()));
                 result
             }
             Msg::Scroll { dx, dy, .. } => self.injector.scroll(dx.into(), dy.into()),
@@ -132,17 +176,17 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                     Ok(())
                 }
             }
-            Msg::Enter { y, seq, .. } => {
+            Msg::Enter { x, y, seq, .. } => {
                 self.release_all("control entered");
                 self.strays = None;
-                match Edge::of(&self.screens.displays(), self.side) {
+                match self.edge() {
                     Some(edge) => {
                         self.screen_found();
                         self.session.activate(now, "the peer took control");
                         self.set_control(Some((seq, edge)));
                         self.screens_checked = Some(now);
                         self.inject_failed = false;
-                        let (x, y) = edge.point(y, ENTER_INSET);
+                        let (x, y) = edge.point(edge.entered_at((x, y)), ENTER_INSET);
                         self.injector.mouse_move_abs(x, y)
                     }
                     // Asleep with the lid closed, or all displays off: there is no edge to come
@@ -167,6 +211,17 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 self.release_all("requested by the peer");
                 Ok(())
             }
+            Msg::Layout { side, shift, rev } => {
+                let theirs = Layout {
+                    peer_side: side,
+                    shift,
+                    rev,
+                };
+                if let Some(ours) = self.link.layout.hear(theirs) {
+                    tracing::info!(?ours, "the layout was changed on the other computer");
+                }
+                Ok(())
+            }
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -182,21 +237,25 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     /// Call after each injected motion, with the cursor position before it. Returns the `Enter`
     /// that hands control back. It is repeated while the user keeps pushing, so losing one
     /// does not matter.
-    fn pushed_over_the_edge(&mut self, before: Option<(i32, i32)>, dx: i32) -> Option<Msg> {
+    fn pushed_over_the_edge(
+        &mut self,
+        before: Option<(i32, i32)>,
+        delta: (i32, i32),
+    ) -> Option<Msg> {
         let Some((seq, edge)) = self.control else {
             return self.stray();
         };
         // Where the movement was going, not where it ended: programs like Barrier swallow
         // every movement to the edge, so the cursor may never get there.
-        let (x, y) = (before?.0.saturating_add(dx), self.injector.cursor_pos()?.1);
-        let outward = edge.outward(dx);
+        let cursor = edge.aim(before?, delta, self.injector.cursor_pos()?);
+        let outward = edge.outward(delta);
         // A held button means a drag is going on.
-        if outward < 0 || !edge.touches((x, y)) || self.held.any_button() {
+        if outward < 0 || !edge.touches(cursor) || self.held.any_button() {
             self.push = 0;
             return None;
         }
         self.push = self.push.saturating_add(outward);
-        (self.push >= PUSH_TO_LEAVE).then(|| leave_by(edge, y, seq))
+        (self.push >= PUSH_TO_LEAVE).then(|| leave_by(edge, cursor, seq))
     }
 
     /// The `Enter` that hands control back because the user asked for it on this machine. If
@@ -207,8 +266,8 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         }
         let (seq, edge) = self.control?;
         tracing::info!("handing control back: this machine's own input asked for it");
-        let y = self.injector.cursor_pos().map_or(0, |(_, y)| y);
-        Some(leave_by(edge, y, seq))
+        let cursor = self.injector.cursor_pos().unwrap_or((0, 0));
+        Some(leave_by(edge, cursor, seq))
     }
 
     /// Call regularly. While controlled, looks at the screens at most every `SCREEN_CHECK`:
@@ -223,10 +282,10 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             return None;
         }
         self.screens_checked = Some(now);
-        match Edge::of(&self.screens.displays(), self.side) {
+        match self.edge() {
             Some(new) if new == edge => None,
             Some(new) => {
-                tracing::info!("the screens changed; leaving by the new edge");
+                tracing::info!("the screens or the layout changed; leaving by the new edge");
                 self.control = Some((seq, new));
                 self.push = 0;
                 None
@@ -239,6 +298,29 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 Some(Msg::Leave { seq: 0 })
             }
         }
+    }
+
+    /// Call regularly. Logs, at debug level and at most every `MOTION_REPORT`, the motion
+    /// that arrived while controlled and where the cursor is now.
+    pub fn report_motion(&mut self, now: Instant) {
+        let since = *self.motion.since.get_or_insert(now);
+        if now.duration_since(since) < MOTION_REPORT {
+            return;
+        }
+        let m = std::mem::take(&mut self.motion);
+        self.motion.since = Some(now);
+        if m.n == 0 || self.control.is_none() || !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        tracing::debug!(
+            n = m.n,
+            sum = ?m.sum,
+            min = ?m.min,
+            max = ?m.max,
+            tracked = ?self.injector.cursor_pos(),
+            real = ?self.screens.cursor_pos(),
+            "motion while controlled"
+        );
     }
 
     fn refuse_control(&mut self, why: &str) {
@@ -292,13 +374,9 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     }
 }
 
-fn leave_by(edge: Edge, y: i32, seq: u32) -> Msg {
-    Msg::Enter {
-        x: edge.peer_x(),
-        y: edge.normalize_y(y),
-        mods: 0,
-        seq,
-    }
+fn leave_by(edge: Edge, cursor: (i32, i32), seq: u32) -> Msg {
+    let (x, y) = edge.enter_at(edge.to_peer(cursor));
+    Msg::Enter { x, y, mods: 0, seq }
 }
 
 /// Receive and inject until `stop` is set. Injecting on the receiving thread avoids a
@@ -354,6 +432,7 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
         if let (Some(to), Some(msg)) = (peer, receiver.check_screens(Instant::now())) {
             let _ = net.reply(to, &msg);
         }
+        receiver.report_motion(Instant::now());
         if suspends.changed(&link.suspends) {
             receiver.peer_gone(Instant::now(), "this computer goes to sleep");
         }
@@ -366,7 +445,19 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{tests::display, NORM_MAX};
+
+    #[test]
+    fn motion_stats_keep_sums_and_extremes() {
+        let mut m = MotionStats::default();
+        for (dx, dy) in [(3, -2), (-7, 5), (1, 0)] {
+            m.add(dx, dy);
+        }
+        assert_eq!(m.n, 3);
+        assert_eq!(m.sum, (-3, 3));
+        assert_eq!(m.min, (-7, -2));
+        assert_eq!(m.max, (3, 5));
+    }
+    use crate::layout::{tests::display, Side, NORM_MAX};
     use nb_platform::{Button, Display, Result};
 
     #[derive(Debug, PartialEq)]
@@ -499,6 +590,32 @@ mod tests {
         assert_eq!(push(4), None, "does not reach the edge");
         assert_eq!(push(7), None);
         assert!(push(7).is_some());
+    }
+
+    #[test]
+    fn a_layout_changed_on_the_other_computer_is_followed() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let enter = |x, y| Msg::Enter {
+            x,
+            y,
+            mods: 0,
+            seq: 7,
+        };
+        r.handle(&enter(NORM_MAX, 0), false, now);
+        // The other computer has this one above it, so it is below this one.
+        let (side, shift, rev) = (Side::Top, 0, 1);
+        r.handle(&Msg::Layout { side, shift, rev }, false, now);
+        assert_eq!(r.link().layout.get().peer_side, Side::Bottom);
+        // The visit that is going on ends over the new edge.
+        r.check_screens(now + SCREEN_CHECK);
+        r.injector.1 = Some((1439, 899));
+        let mut push = |dx, dy| r.handle(&Msg::Motion { seq: 1, dx, dy }, false, now);
+        assert_eq!(push(50, 0), None);
+        assert_eq!(push(3, 9), None);
+        assert_eq!(push(0, 1), Some(enter(NORM_MAX, 0)));
+        // And the next one starts there.
+        r.handle(&enter(0, NORM_MAX), false, now);
+        assert_eq!(r.injector.0.last(), Some(&Did::Abs(0, 898)));
     }
 
     #[test]

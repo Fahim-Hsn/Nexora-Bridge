@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use common::{wait_for, Fake, StopOnDrop, SCREEN};
+use common::{wait_for, Fake, StopOnDrop};
 use crossbeam_channel::Sender;
 use nb_core::config::{Config, Remap};
 use nb_core::held::Held;
-use nb_core::layout::{Edge, Side};
+use nb_core::layout::Side;
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
@@ -154,10 +154,9 @@ fn with_bad_network(test: impl FnOnce(&Sender<RawEvent>, &Fake, &Fake, &AtomicBo
             serve(&mut server, &mut r, &stop).unwrap();
         });
         s.spawn(|| {
-            let edge = Edge::of(&[SCREEN], Side::Left);
-            let mut router = Router::new(edge, Config::default().return_hotkeys);
-            let link = Link::default();
-            sender::run(&mut client, &pc, &events, &mut router, &link, &stop).unwrap();
+            let mut router = Router::new(None, Config::default().return_hotkeys);
+            let link = Link::new(Side::Left);
+            sender::run(&mut client, &pc, &pc, &events, &mut router, &link, &stop).unwrap();
         });
 
         test(&input, &pc, &mac, &cut);

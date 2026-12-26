@@ -3,8 +3,10 @@
 
 mod capture;
 mod clipboard;
+mod dib;
 mod injector;
 mod power;
+mod processes;
 mod screens;
 mod secrets;
 
@@ -12,5 +14,6 @@ pub use capture::WinCapture;
 pub use clipboard::WinClipboard;
 pub use injector::WinInjector;
 pub use power::WinPowerWatch;
+pub use processes::running_programs;
 pub use screens::WinScreens;
 pub use secrets::WinSecretStore;

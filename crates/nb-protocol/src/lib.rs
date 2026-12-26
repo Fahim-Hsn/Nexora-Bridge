@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version, checked in the first handshake.
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 
 /// Mouse buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +22,42 @@ pub enum Button {
     Middle,
     Back,
     Forward,
+}
+
+/// Where the other computer is, seen from the one that says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Side {
+    /// The name in `layout.toml` and docs/IPC.md.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    /// Is the other computer above or below? Then the edge between them runs along x.
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
 }
 
 /// Messages exchanged between two peers.
@@ -75,6 +111,15 @@ pub enum Msg {
         dx: i16,
         dy: i16,
     },
+
+    // ---- Control stream, since version 2 ----
+    /// The sender's layout: where it has this peer, how far shifted along the edge (in
+    /// thousandths), and a number that goes up with every change by the user.
+    Layout {
+        side: Side,
+        shift: i16,
+        rev: u32,
+    },
 }
 
 /// Encode a message to bytes.
@@ -122,6 +167,11 @@ mod tests {
                 seq: u32::MAX,
             },
             Msg::Ping { t: u64::MAX },
+            Msg::Layout {
+                side: Side::Bottom,
+                shift: i16::MIN,
+                rev: u32::MAX,
+            },
             Msg::Motion {
                 seq: u16::MAX,
                 dx: i16::MIN,

@@ -13,13 +13,16 @@ use anyhow::Context;
 use args::Mode;
 use nb_core::config::Config;
 use nb_core::held::Held;
-use nb_core::layout::{Edge, PEER_SIDE};
-use nb_core::peers::{Peer, Peers};
+use nb_core::layout::Layout;
+use nb_core::pairing::{self, Pairing};
+use nb_core::peers::{self, Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::target::Target;
-use nb_core::{clipboard, logs, sender, Link};
-use nb_net::{Allow, Announcement, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust};
+use nb_core::{clipboard, ipc, logs, sender, Link};
+use nb_net::{
+    Allow, Announcement, Cancel, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust,
+};
 use nb_platform::{InputInjector, ScreenInfo};
 
 fn main() -> anyhow::Result<()> {
@@ -57,7 +60,14 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         config.port = port;
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(others) = platform::other_kvm().filter(|o| !o.is_empty()) {
+        tracing::warn!(
+            "{} is running too and can disturb the mouse at the edge: quit it",
+            others.join(" and ")
+        );
+    }
+
+    let stop = stop_flag();
     let s = stop.clone();
     ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
 
@@ -65,8 +75,8 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         Mode::Pair(ip) => pair(ip, &config)?,
         Mode::Link(ip) => link(ip, config, &stop)?,
         Mode::Listen { allow, dry_run } => {
-            let identity = identity()?;
-            let (trust, allow, _discovery) = if allow.is_loopback() {
+            let identity = Arc::new(identity()?);
+            let (trust, allow, discovery) = if allow.is_loopback() {
                 (Trust::Any, Allow::Loopback, None)
             } else {
                 let target = Target::choose(Some(allow), &Peers::load()?)?;
@@ -74,8 +84,20 @@ fn run(args: args::Args) -> anyhow::Result<()> {
                 (target.trust, Allow::Ip(allow), discovery)
             };
             let (mut net, mut receiver) = listen(&identity, trust, allow, &config, dry_run)?;
+            // Tools and tests on loopback need no UI, and a second daemon must not fail on it.
+            let _ui = (allow != Allow::Loopback).then(|| {
+                serve_ui(
+                    &identity,
+                    "listen",
+                    &config,
+                    receiver.link(),
+                    discovery.clone(),
+                    None,
+                )
+            });
             let _power = watch_power(receiver.link());
             watch_permission(receiver.link());
+            keep_layout(receiver.link());
             // On loopback anyone on this computer could connect; tools need no clipboard.
             if !dry_run && allow != Allow::Loopback {
                 sync_clipboard(&config, &receiver.link(), None, net.clipboard());
@@ -84,14 +106,23 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         }
         Mode::Peer(ip) => {
             let target = Target::choose(ip, &Peers::load()?)?;
-            let identity = identity()?;
+            let identity = Arc::new(identity()?);
             let discovery = target
                 .peer
                 .as_ref()
                 .and_then(|_| announce(&identity, config.port));
-            let link = Arc::new(Link::default());
+            let link = Arc::new(Link::new(layout()));
+            let _ui = serve_ui(
+                &identity,
+                "peer",
+                &config,
+                link.clone(),
+                discovery.clone(),
+                None,
+            );
             let _power = watch_power(link.clone());
             watch_permission(link.clone());
+            keep_layout(link.clone());
             control(&identity, &target, discovery, config, None, &link, &stop)?
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
@@ -99,17 +130,31 @@ fn run(args: args::Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Ends the daemon when set: by Ctrl+C, by the UI, or when one half of it fails.
+fn stop_flag() -> Arc<AtomicBool> {
+    static STOP: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+    STOP.get_or_init(Arc::default).clone()
+}
+
 type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
 
 /// Both directions. The receiver has its own thread, so that injecting never waits for
 /// capturing.
 fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
+    let identity = Arc::new(identity()?);
+    let (ui, announced) = if ip.is_none_or(|ip| !ip.is_loopback()) && Peers::load()?.is_empty() {
+        match idle(&identity, &config, stop) {
+            Some(idle) => idle,
+            None => return Ok(()),
+        }
+    } else {
+        (None, None)
+    };
     let target = Target::choose(ip, &Peers::load()?)?;
-    let identity = identity()?;
     let discovery = target
         .peer
         .as_ref()
-        .and_then(|_| announce(&identity, config.port));
+        .and_then(|_| announced.or_else(|| announce(&identity, config.port)));
     let (mut net, mut receiver) = listen(
         &identity,
         target.trust.clone(),
@@ -118,8 +163,17 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         false,
     )?;
     let link = receiver.link();
+    let _ui = serve_ui(
+        &identity,
+        "link",
+        &config,
+        link.clone(),
+        discovery.clone(),
+        ui,
+    );
     let _power = watch_power(link.clone());
     watch_permission(link.clone());
+    keep_layout(link.clone());
     let clips = net.clipboard();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
@@ -133,6 +187,195 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         served.join().expect("receiver thread panicked")?;
         result
     })
+}
+
+/// How often an idle daemon looks for a new peer.
+const IDLE_LOOK: Duration = Duration::from_millis(500);
+
+/// Not paired yet: announce this computer and serve the UI, so that the user can pair from
+/// it, or with `--pair` from a terminal; then go on as `--link` with that UI server and
+/// announcement. `None`: stopped first.
+fn idle(
+    identity: &Arc<Identity>,
+    config: &Config,
+    stop: &AtomicBool,
+) -> Option<(Option<UiServer>, Option<Arc<Discovery>>)> {
+    tracing::info!("not paired with any computer yet: pair from the UI, or run --pair");
+    let discovery = announce(identity, config.port);
+    let ui = serve_ui(
+        identity,
+        "idle",
+        config,
+        Arc::new(Link::new(layout())),
+        discovery.clone(),
+        None,
+    );
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match Peers::load() {
+            Ok(peers) if !peers.is_empty() => break,
+            Ok(_) => {}
+            Err(e) => tracing::warn!("{e:#}"),
+        }
+        std::thread::sleep(IDLE_LOOK);
+    }
+    tracing::info!("paired; starting as --link");
+    Some((ui, discovery))
+}
+
+/// Where the other computer is, from layout.toml.
+fn layout() -> Layout {
+    nb_core::config::dir()
+        .map_or(Ok(Layout::default()), |dir| Layout::load(&dir))
+        .inspect_err(|e| {
+            tracing::warn!("{e:#}; the other computer is taken to be on the default side")
+        })
+        .unwrap_or_default()
+}
+
+/// How often to look whether the other computer has changed the layout.
+const LAYOUT_LOOK: Duration = Duration::from_millis(500);
+
+/// Write a layout that came from the other computer to layout.toml. On a thread of its own:
+/// disk I/O stays off the input path.
+fn keep_layout(link: Arc<Link>) {
+    let Some(dir) = nb_core::config::dir() else {
+        return;
+    };
+    let mut saved = link.layout.get();
+    let keep = move || loop {
+        std::thread::sleep(LAYOUT_LOOK);
+        let now = link.layout.get();
+        if now == saved {
+            continue;
+        }
+        saved = now;
+        if let Err(e) = now.save(&dir) {
+            tracing::warn!("the layout is forgotten when the daemon ends: {e:#}");
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("layout-keeper".into())
+        .spawn(keep)
+    {
+        tracing::warn!("a layout from the other computer is not saved: {e}");
+    }
+}
+
+/// Stops the UI server when dropped.
+struct UiServer {
+    stop: Arc<AtomicBool>,
+    current: Arc<ipc::Current>,
+}
+
+impl Drop for UiServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Serve the UI (docs/IPC.md). The daemon works without it, so a failure is only a warning.
+/// `ui`: the server an idle daemon runs already; its UIs carry on with the new state.
+fn serve_ui(
+    identity: &Arc<Identity>,
+    mode: &'static str,
+    config: &Config,
+    link: Arc<Link>,
+    discovery: Option<Arc<Discovery>>,
+    ui: Option<UiServer>,
+) -> Option<UiServer> {
+    let me = identity.device_id().to_string();
+    let found = discovery.clone();
+    let discover = move || {
+        let Some(discovery) = &found else {
+            return Vec::new();
+        };
+        discovery
+            .peers()
+            .into_iter()
+            .filter(|p| p.id != me)
+            .map(|p| {
+                let mut addrs: Vec<IpAddr> = Vec::new();
+                for ip in p.addrs.iter().map(|a| a.ip()) {
+                    if !addrs.contains(&ip) {
+                        addrs.push(ip);
+                    }
+                }
+                addrs.sort_by_key(|ip| !ip.is_ipv4());
+                ipc::Found {
+                    id: p.id,
+                    name: p.name,
+                    os: p.os,
+                    addrs,
+                }
+            })
+            .collect()
+    };
+    let port = pairing::port(config.port);
+    let pairing = Pairing::new(
+        identity.clone(),
+        port,
+        port,
+        nb_core::config::dir().map(|dir| dir.join(peers::FILE)),
+        Box::new(|| {}),
+    );
+    let peers = move || {
+        let paired = Peers::load().map(|p| p.0).unwrap_or_default();
+        paired
+            .into_iter()
+            .map(|p| {
+                let id = p.key.device_id().to_string();
+                let seen = discovery.as_ref().and_then(|d| d.find(&id));
+                ipc::PeerView {
+                    name: seen.as_ref().map(|s| s.name.clone()),
+                    os: seen.as_ref().map(|s| s.os.clone()),
+                    addr: seen
+                        .as_ref()
+                        .and_then(|s| s.addrs.first().map(|a| a.ip()))
+                        .or(p.addr),
+                    found: seen.is_some(),
+                    id,
+                }
+            })
+            .collect()
+    };
+    let context = ipc::Context {
+        link,
+        device: ipc::Device {
+            id: identity.device_id().to_string(),
+            name: hostname(),
+            os: std::env::consts::OS.into(),
+        },
+        mode,
+        config: Mutex::new(config.clone()),
+        dir: nb_core::config::dir(),
+        peers: Box::new(peers),
+        displays: Box::new(|| platform::Screens.displays()),
+        discover: Box::new(discover),
+        pairing: Some(pairing),
+        other_kvm: Box::new(platform::other_kvm),
+        diag: Default::default(),
+        stop: stop_flag(),
+    };
+    if let Some(ui) = ui {
+        ui.current.replace(context);
+        return Some(ui);
+    }
+    let endpoint = ipc::endpoint()?;
+    let listener = match ipc::bind(&endpoint) {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::warn!("the UI cannot connect to this daemon: {e}");
+            return None;
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let current = ipc::Current::new(context);
+    ipc::serve(listener, current.clone(), stop.clone());
+    tracing::info!(%endpoint, "the UI can connect");
+    Some(UiServer { stop, current })
 }
 
 /// Without it the heartbeat still notices the sleep, only later.
@@ -230,7 +473,7 @@ fn listen(
             injector,
             platform::Screens,
             held,
-            PEER_SIDE,
+            layout(),
             config.remap.clone(),
         ),
     ))
@@ -251,8 +494,8 @@ fn control(
     if target.peer.is_some() {
         sync_clipboard(&config, link, net.clipboard(), incoming);
     }
-    let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
-    let mut router = Router::new(edge, config.return_hotkeys);
+    // `sender::run` sets the edge from the layout in `link`.
+    let mut router = Router::new(None, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
     tracing::info!(
@@ -265,7 +508,15 @@ fn control(
         if let Some(peer) = &target.peer {
             s.spawn(|| remember(peer.clone(), &remote, stop));
         }
-        let result = sender::run(&mut net, &*capture, &rx, &mut router, link, stop);
+        let result = sender::run(
+            &mut net,
+            &*capture,
+            &platform::Screens,
+            &rx,
+            &mut router,
+            link,
+            stop,
+        );
         // Ends `remember` too.
         stop.store(true, Ordering::Relaxed);
         result
@@ -333,21 +584,19 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// How long the other computer has to start pairing too.
-const PAIR_TIME: Duration = Duration::from_secs(120);
-/// How long both users have to compare the code and answer, once it is shown.
-const ANSWER_TIME: Duration = Duration::from_secs(120);
-
 fn pair(ip: IpAddr, config: &Config) -> anyhow::Result<()> {
+    use pairing::{ANSWER_TIME, PAIR_TIME};
     let identity = identity()?;
-    let peer = SocketAddr::from((ip, config.port));
-    println!("Pairing with {peer}. Run `nexora-bridge-daemon --pair <this computer's IP>` on the other computer now.");
+    let port = pairing::port(config.port);
+    let peer = SocketAddr::from((ip, port));
+    println!("Pairing with {ip}. On the other computer, pair with this one from the Nexora Bridge window, or run `nexora-bridge-daemon --pair <this computer's IP>`, now.");
     let paired = nb_net::pair(
         &identity,
-        config.port,
+        port,
         peer,
         PAIR_TIME,
         ANSWER_TIME,
+        &Cancel::default(),
         |code, id| {
             println!();
             println!("    Code: {code}");

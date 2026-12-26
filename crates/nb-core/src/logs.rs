@@ -258,7 +258,7 @@ fn prune(dir: &Path, current: &Path, now: SystemTime) -> io::Result<()> {
 }
 
 /// `("2026-12-25", "200955")`.
-fn utc(time: SystemTime) -> (String, String) {
+pub(crate) fn utc(time: SystemTime) -> (String, String) {
     let secs = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (days, s) = (secs / 86400, secs % 86400);
     // Days to a date, by Howard Hinnant's `civil_from_days`: years start in March, so the

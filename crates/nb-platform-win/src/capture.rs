@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Sender};
@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
     EVENT_SYSTEM_DESKTOPSWITCH, HC_ACTION, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN,
-    SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WINEVENT_OUTOFCONTEXT, WM_APP,
+    SM_CYSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WINEVENT_OUTOFCONTEXT,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     XBUTTON1,
@@ -41,8 +41,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::screens::{use_physical_pixels, WinScreens};
 
-/// Thread message: a grab has started.
-const WM_GRABBED: u32 = WM_APP;
 const RETRY_MS: u32 = 10;
 /// How often the hooks are checked, see [`Session::check_hooks`].
 const WATCHDOG_MS: u32 = 1000;
@@ -50,12 +48,15 @@ const WATCHDOG_MS: u32 = 1000;
 const DEAD_AFTER_MS: u32 = 1000;
 /// Test only: remove the hooks behind the watchdog's back, as Windows does.
 #[cfg(test)]
-const WM_TEST_LOSE_HOOKS: u32 = WM_APP + 1;
+const WM_TEST_LOSE_HOOKS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 
 /// Swallow local mouse input? Static because hook callbacks get no user data. A crash ends
 /// the grab too: Windows removes the hooks of a dead process.
 static GRAB: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Where the cursor stood at the first movement of this grab, see [`pack`].
+static GRABBED_AT: AtomicU64 = AtomicU64::new(NOWHERE);
+const NOWHERE: u64 = u64::MAX;
 /// How often the watchdog has put the hooks back, for diagnostics.
 pub static HOOK_REINSTALLS: AtomicU32 = AtomicU32::new(0);
 
@@ -67,10 +68,64 @@ thread_local! {
     static RETRY_TIMER: Cell<usize> = const { Cell::new(0) };
     static BUTTONS: Cell<Routed> = Cell::default();
     static KEYS: Cell<Routed> = Cell::default();
-    /// `GetTickCount` when the cursor was last moved to the center.
-    static CENTERED_AT: Cell<Option<u32>> = const { Cell::new(None) };
     /// Time stamp of the last event any hook saw, injected ones included.
     static LAST_HOOK: Cell<u32> = const { Cell::new(0) };
+    static MOTION: Cell<MotionStats> = Cell::default();
+}
+
+/// What the mouse hook saw during a grab since the last report. Plain counters, so the hook
+/// only adds; the message loop logs them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MotionStats {
+    n: u32,
+    sum: (i64, i64),
+    min: (i32, i32),
+    max: (i32, i32),
+    /// Movements that a program made. They pass the hook and move the real cursor.
+    injected: u32,
+    /// The cursor before the last movement, and the position Windows proposed for it.
+    cursor: (i32, i32),
+    proposed: (i32, i32),
+}
+
+impl MotionStats {
+    fn add(&mut self, cursor: (i32, i32), proposed: (i32, i32)) {
+        let (dx, dy) = (proposed.0 - cursor.0, proposed.1 - cursor.1);
+        if self.n == 0 {
+            (self.min, self.max) = ((dx, dy), (dx, dy));
+        }
+        self.n += 1;
+        self.sum = (self.sum.0 + i64::from(dx), self.sum.1 + i64::from(dy));
+        self.min = (self.min.0.min(dx), self.min.1.min(dy));
+        self.max = (self.max.0.max(dx), self.max.1.max(dy));
+        (self.cursor, self.proposed) = (cursor, proposed);
+    }
+}
+
+fn count_motion(change: impl FnOnce(&mut MotionStats)) {
+    let mut stats = MOTION.get();
+    change(&mut stats);
+    MOTION.set(stats);
+}
+
+/// Log the motion of the last second at debug level. Called from the message loop, never
+/// from a hook.
+fn report_motion() {
+    let m = MOTION.take();
+    if m == MotionStats::default() {
+        return;
+    }
+    tracing::debug!(
+        n = m.n,
+        sum = ?m.sum,
+        min = ?m.min,
+        max = ?m.max,
+        injected = m.injected,
+        last_cursor = ?m.cursor,
+        last_proposed = ?m.proposed,
+        cursor_now = ?WinScreens.cursor_pos(),
+        "motion while grabbed"
+    );
 }
 
 /// Captures mouse, wheel and keyboard.
@@ -111,11 +166,12 @@ impl InputCapture for WinCapture {
     }
 
     fn set_grab(&self, grab: bool) {
-        GRAB.store(grab, Ordering::SeqCst);
-        if let (true, Some((id, _))) = (grab, &self.thread) {
-            // SAFETY: posting to a thread needs no pointers; a dead thread is an error.
-            unsafe { PostThreadMessageW(*id, WM_GRABBED, 0, 0) };
+        if grab {
+            GRABBED_AT.store(NOWHERE, Ordering::SeqCst);
+        } else if GRAB.load(Ordering::SeqCst) {
+            leave_the_edge();
         }
+        GRAB.store(grab, Ordering::SeqCst);
     }
 
     fn move_cursor(&self, x: i32, y: i32) {
@@ -197,8 +253,10 @@ impl Session {
         // SAFETY: `msg` is valid to write to. 0 is WM_QUIT, -1 an error.
         while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
             match msg.message {
-                WM_GRABBED => center_cursor(),
-                WM_TIMER if msg.wParam == self.watchdog => self.check_hooks(),
+                WM_TIMER if msg.wParam == self.watchdog => {
+                    self.check_hooks();
+                    report_motion();
+                }
                 WM_TIMER => retry(),
                 #[cfg(test)]
                 WM_TEST_LOSE_HOOKS => {
@@ -299,20 +357,33 @@ fn input_desktop_is_ours() -> bool {
     }
 }
 
-/// Move the cursor away from the edge, so that it does not switch right back when control
-/// returns. Until then it stays there, because the hook swallows every movement.
+/// Before a grab ends: if the cursor still stands where the grab began, move it to the
+/// center, so that it does not switch right back. The router or the peer may have put it
+/// somewhere else already; then it stays there.
 ///
-/// No `ClipCursor` here: a clip outlives a killed process and would lock the user out.
-fn center_cursor() {
+/// Never move the cursor while the grab goes on. An event that is on its way to the hook at
+/// that moment makes Windows go on from the old position, while `GetCursorPos` reports the
+/// new one. Swallowed events never correct that, so every movement would be off by the
+/// distance between the two.
+///
+/// No `ClipCursor` either: a clip outlives a killed process and would lock the user out.
+fn leave_the_edge() {
+    if GRABBED_AT.load(Ordering::SeqCst) != pack(WinScreens.cursor_pos()) {
+        return;
+    }
     // SAFETY: these calls have no preconditions.
-    let now = unsafe {
+    unsafe {
         SetCursorPos(
             GetSystemMetrics(SM_CXSCREEN) / 2,
             GetSystemMetrics(SM_CYSCREEN) / 2,
-        );
-        GetTickCount()
+        )
     };
-    CENTERED_AT.set(Some(now));
+}
+
+/// A position as one atomic value. (-1, -1) looks like [`NOWHERE`]; the cursor then just
+/// stays where it is.
+fn pack((x, y): (i32, i32)) -> u64 {
+    (u64::from(x as u32) << 32) | u64::from(y as u32)
 }
 
 /// Hand an event to the router without blocking.
@@ -356,14 +427,24 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 /// see the event.
 fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32)) -> bool {
     if info.flags & LLMHF_INJECTED != 0 {
+        if grab && message == WM_MOUSEMOVE {
+            count_motion(|m| m.injected += 1);
+        }
         return false;
     }
     if message == WM_MOUSEMOVE {
         let (x, y) = (info.pt.x, info.pt.y);
         if !grab {
             emit(RawEvent::MousePos { x, y });
-        } else if is_stale(info.time) {
-            return true;
+        } else {
+            // Only the first one of a grab changes it.
+            let _ = GRABBED_AT.compare_exchange(
+                NOWHERE,
+                pack(cursor),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            count_motion(|m| m.add(cursor, (x, y)));
         }
         let (dx, dy) = (x - cursor.0, y - cursor.1);
         if (dx, dy) != (0, 0) {
@@ -385,16 +466,6 @@ fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT, grab: bool, cursor: (i32, i32))
     BUTTONS.set(buttons);
     emit(RawEvent::Button { btn, down });
     swallow
-}
-
-/// Was the movement measured before the cursor went to the center? Then its position does not
-/// match the cursor any more and would look like a jump across half the screen.
-fn is_stale(time: u32) -> bool {
-    // The clock ticks every 16 ms, so equal counts as before. The difference is signed
-    // because the clock wraps.
-    CENTERED_AT
-        .get()
-        .is_some_and(|t| time.wrapping_sub(t) as i32 <= 0)
 }
 
 /// The amount is a signed number in the upper half of `data`, 120 per notch.
@@ -627,22 +698,35 @@ mod tests {
     }
 
     #[test]
-    fn grabbed_moves_report_motion_unless_they_are_stale() {
+    fn grabbed_moves_report_motion() {
         let rx = connect();
-        let mut info = at(103, 99);
+        let info = at(103, 99);
         assert!(on_mouse(WM_MOUSEMOVE, &info, true, (100, 100)));
         assert_eq!(rx.try_recv(), Ok(RawEvent::MouseDelta { dx: 3, dy: -1 }));
+    }
 
-        // Measured before the cursor was moved to the center, also when the clock wraps.
-        CENTERED_AT.set(Some(5));
-        for time in [5, u32::MAX] {
-            info.time = time;
-            assert!(on_mouse(WM_MOUSEMOVE, &info, true, (1280, 720)));
-            assert!(rx.try_recv().is_err());
-        }
-        info.time = 6;
-        assert!(on_mouse(WM_MOUSEMOVE, &info, true, (100, 100)));
-        assert!(rx.try_recv().is_ok());
+    #[test]
+    fn motion_is_counted_only_while_grabbed() {
+        let _rx = connect();
+        MOTION.take();
+        on_mouse(WM_MOUSEMOVE, &at(7, 7), false, (0, 0));
+        assert_eq!(MOTION.get(), MotionStats::default());
+
+        on_mouse(WM_MOUSEMOVE, &at(103, 99), true, (100, 100));
+        on_mouse(WM_MOUSEMOVE, &at(95, 104), true, (100, 100));
+        let mut injected = at(0, 0);
+        injected.flags = LLMHF_INJECTED;
+        on_mouse(WM_MOUSEMOVE, &injected, true, (100, 100));
+        let expected = MotionStats {
+            n: 2,
+            sum: (-2, 3),
+            min: (-5, -1),
+            max: (3, 4),
+            injected: 1,
+            cursor: (100, 100),
+            proposed: (95, 104),
+        };
+        assert_eq!(MOTION.get(), expected);
     }
 
     #[test]
@@ -755,26 +839,43 @@ mod tests {
 
     #[test]
     #[ignore = "moves the real cursor; run by hand"]
-    fn grab_centers_the_cursor() {
-        let before = WinScreens.cursor_pos();
-        let (tx, _rx) = bounded(16);
-        let mut capture = WinCapture::new();
-        capture.start(tx).unwrap();
-        // SAFETY: no preconditions.
-        unsafe { SetCursorPos(0, 0) };
-        capture.set_grab(true);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let during = WinScreens.cursor_pos();
-        capture.stop();
+    fn the_cursor_moves_only_when_the_grab_ends() {
+        let put = |(x, y)| {
+            // SAFETY: no preconditions.
+            unsafe { SetCursorPos(x, y) };
+        };
         // SAFETY: no preconditions.
         let center = unsafe {
-            SetCursorPos(before.0, before.1);
             (
                 GetSystemMetrics(SM_CXSCREEN) / 2,
                 GetSystemMetrics(SM_CYSCREEN) / 2,
             )
         };
-        assert_eq!(during, center);
+        let before = WinScreens.cursor_pos();
+        let (tx, _rx) = bounded(16);
+        let mut capture = WinCapture::new();
+        capture.start(tx).unwrap();
+
+        put((0, 300));
+        capture.set_grab(true);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let during = WinScreens.cursor_pos();
+        // What the hook does at the first movement.
+        GRABBED_AT.store(pack(during), Ordering::SeqCst);
+        capture.set_grab(false);
+        let after = WinScreens.cursor_pos();
+
+        // The router chose a place itself.
+        put((0, 300));
+        capture.set_grab(true);
+        GRABBED_AT.store(pack((0, 300)), Ordering::SeqCst);
+        capture.move_cursor(10, 200);
+        capture.set_grab(false);
+        let chosen = WinScreens.cursor_pos();
+
+        capture.stop();
+        put(before);
+        assert_eq!((during, after, chosen), ((0, 300), center, (10, 200)));
     }
 
     #[test]
