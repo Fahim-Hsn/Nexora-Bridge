@@ -7,6 +7,7 @@
   let layout = $state<Layout | null>(null);
   let error = $state("");
   let saved = $state(false);
+  let restart = $state(false);
   let drag: { startX: number; dx: number } | null = $state(null);
   let hoverEdge = $state(false);
 
@@ -60,9 +61,10 @@
     if (side === layout.peer_side) return;
     error = "";
     try {
-      await live.daemon!.call("layout.set", { peer_side: side });
+      const r = await live.daemon!.call("layout.set", { peer_side: side });
       layout = { ...layout, peer_side: side };
       saved = true;
+      restart = r.restart_needed;
       setTimeout(() => (saved = false), 1800);
     } catch (e) {
       error = describe(e);
@@ -117,6 +119,13 @@
       <span class="side">{layout.peer_side}</span>
       {#if saved}<span class="saved">Saved</span>{/if}
     </div>
+    {#if restart}
+      <!-- Each computer keeps its own side (docs/IPC.md), so the other one is set there. -->
+      <p class="notice">
+        Restart the bridge on this computer to use the new side. On {peerName}, put this computer on the
+        {layout.peer_side === "right" ? "left" : "right"}.
+      </p>
+    {/if}
     <p class="hint">Top, bottom and several monitors per computer come with version 1.0.</p>
   {:else if error}
     <p class="error">{error}</p>
@@ -232,6 +241,11 @@
     color: var(--c-accent);
     font-size: var(--s-small);
     margin-left: auto;
+  }
+
+  .notice {
+    color: var(--c-warning);
+    font-size: var(--s-small);
   }
 
   .hint {
