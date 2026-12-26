@@ -128,6 +128,16 @@ pub trait Clipboard: Send {
     /// alone, as password managers do.
     fn read_text(&mut self) -> Result<Option<String>>;
     fn write_text(&mut self, text: &str) -> Result<()>;
+    /// The copied image as PNG bytes, whatever format the OS keeps it in. `None` as for
+    /// [`Clipboard::read_text`], and also when there is no image. Callers ask for text first.
+    fn read_png(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Replaces the content with the image, in the OS's own image formats.
+    fn write_png(&mut self, png: &[u8]) -> Result<()> {
+        let _ = png;
+        Err(PlatformError::Unsupported)
+    }
 }
 
 /// Windows line ends to LF.
