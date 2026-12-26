@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 
 use crate::config::{Config, Settings};
 use crate::layout::{Layout, Side};
+use crate::pairing::{self, Event, Pairing};
+use crate::peers::{self, Peers};
 use crate::session::State;
 use crate::status::{state_name, uptime_ms, DirectionView};
 use crate::{Link, Switch};
@@ -76,6 +78,16 @@ pub struct PeerView {
     pub found: bool,
 }
 
+/// A computer announcing itself on the LAN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    /// IPv4 first.
+    pub addrs: Vec<IpAddr>,
+}
+
 /// What the server answers from. The closures ask the parts of the daemon that are not
 /// shared otherwise.
 pub struct Context {
@@ -90,6 +102,28 @@ pub struct Context {
     pub dir: Option<PathBuf>,
     pub peers: Box<dyn Fn() -> Vec<PeerView> + Send + Sync>,
     pub displays: Box<dyn Fn() -> Vec<Display> + Send + Sync>,
+    /// Everything on the LAN right now, this computer left out.
+    pub discover: Box<dyn Fn() -> Vec<Found> + Send + Sync>,
+    /// `None`: this daemon cannot pair (no device key it may share, as on loopback).
+    pub pairing: Option<Arc<Pairing>>,
+}
+
+/// The context the server answers from. An idle daemon replaces it once it has paired, and
+/// the UIs that are connected carry on with the new one.
+pub struct Current(RwLock<Arc<Context>>);
+
+impl Current {
+    pub fn new(context: Context) -> Arc<Self> {
+        Arc::new(Self(RwLock::new(Arc::new(context))))
+    }
+
+    pub fn get(&self) -> Arc<Context> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn replace(&self, context: Context) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(context);
+    }
 }
 
 /// Where the daemon listens: the pipe name on Windows, the socket path elsewhere.
@@ -164,7 +198,7 @@ fn owner_only(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
 }
 
 /// Serve connections on a thread of its own until `stop` is set.
-pub fn serve(listener: Listener, context: Arc<Context>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+pub fn serve(listener: Listener, current: Arc<Current>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("ipc".into())
         .spawn(move || {
@@ -177,11 +211,11 @@ pub fn serve(listener: Listener, context: Arc<Context>, stop: Arc<AtomicBool>) -
                             tracing::warn!("the UI cannot connect: {e}");
                             continue;
                         }
-                        let context = context.clone();
+                        let current = current.clone();
                         let stop = stop.clone();
                         let _ = std::thread::Builder::new()
                             .name("ipc-client".into())
-                            .spawn(move || connection(stream, &context, &stop));
+                            .spawn(move || connection(stream, &current, &stop));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         std::thread::sleep(LOOK);
@@ -197,7 +231,7 @@ pub fn serve(listener: Listener, context: Arc<Context>, stop: Arc<AtomicBool>) -
 }
 
 /// One UI. Requests are answered in order; notifications go out between the answers.
-fn connection(stream: Stream, context: &Context, stop: &AtomicBool) {
+fn connection(stream: Stream, current: &Arc<Current>, stop: &AtomicBool) {
     let stream = Shared(Arc::new(stream));
     let mut send = stream.clone();
     let (out, lines) = bounded::<String>(QUEUE);
@@ -218,7 +252,7 @@ fn connection(stream: Stream, context: &Context, stop: &AtomicBool) {
             Ok(true) => {}
             Ok(false) | Err(_) => break,
         }
-        let (answer, close) = handle(&line, context, &subscribed, &out);
+        let (answer, close) = handle(&line, current, &subscribed, &out);
         if let Some(answer) = answer {
             if !push(&out, answer) {
                 break;
@@ -286,7 +320,7 @@ fn push(out: &Sender<String>, message: Value) -> bool {
 /// The answer to one line, if it needs one, and whether to close the connection after it.
 fn handle(
     line: &[u8],
-    context: &Context,
+    current: &Arc<Current>,
     subscribed: &Arc<AtomicBool>,
     out: &Sender<String>,
 ) -> (Option<Value>, bool) {
@@ -309,7 +343,7 @@ fn handle(
         return (Some(answer), false);
     };
     let params = request.get("params").cloned().unwrap_or(Value::Null);
-    let result = call(method, &params, context, subscribed, out);
+    let result = call(method, &params, current, subscribed, out);
     // A request without an id is a notification: no answer, not even an error.
     let answer = id.map(|id| match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -327,19 +361,19 @@ type Answer = Result<Value, (i64, String)>;
 fn call(
     method: &str,
     params: &Value,
-    context: &Context,
+    current: &Arc<Current>,
     subscribed: &Arc<AtomicBool>,
     out: &Sender<String>,
 ) -> Answer {
+    let context = &*current.get();
     match method {
         "status.get" => Ok(status(context)),
         "status.subscribe" => {
             if !subscribed.swap(true, Ordering::Relaxed) {
                 // The first `status` goes out after this answer: the pusher waits for its turn
                 // on the same queue.
-                let (subscribed, out) = (subscribed.clone(), out.clone());
-                let context = context.snapshot();
-                std::thread::spawn(move || push_status(&context, &subscribed, &out));
+                let (subscribed, out, current) = (subscribed.clone(), out.clone(), current.clone());
+                std::thread::spawn(move || push_status(&current, &subscribed, &out));
             }
             Ok(json!({"subscribed": true}))
         }
@@ -348,6 +382,24 @@ fn call(
             Ok(json!({"subscribed": false}))
         }
         "peers.list" => Ok(json!({"peers": peers(context)})),
+        "peers.discover" => Ok(discover(context)),
+        "peers.pair" => pair(params, context, out),
+        "peers.confirm" => {
+            let accept = param(params, "accept", Value::as_bool)?;
+            if pairing_of(context)?.confirm(accept) {
+                Ok(json!({"ok": true}))
+            } else {
+                Err((
+                    code::INVALID_REQUEST,
+                    "no pairing waits for an answer".into(),
+                ))
+            }
+        }
+        "peers.cancel" => {
+            pairing_of(context)?.cancel();
+            Ok(json!({"ok": true}))
+        }
+        "peers.remove" => remove(params, context),
         "layout.get" => Ok(layout(context)),
         "layout.set" => set_layout(params, context),
         "config.get" => {
@@ -360,8 +412,7 @@ fn call(
             context.link.locked.store(locked, Ordering::Relaxed);
             Ok(json!({"ok": true}))
         }
-        "peers.discover" | "peers.pair" | "peers.confirm" | "peers.cancel" | "peers.remove"
-        | "diag.run" | "diag.export" => Err((
+        "diag.run" | "diag.export" => Err((
             code::UNSUPPORTED,
             format!("{method} is not in this build yet"),
         )),
@@ -508,11 +559,18 @@ struct Snapshot {
 
 /// Pushes `status` on changes and `rtt` for new round trips until `subscribed` is cleared or
 /// the connection closes.
-fn push_status(snapshot: &Snapshot, subscribed: &AtomicBool, out: &Sender<String>) {
+fn push_status(current: &Current, subscribed: &AtomicBool, out: &Sender<String>) {
+    let mut context = current.get();
+    let mut snapshot = context.snapshot();
     let mut last: Option<Value> = None;
     let mut rtt_samples = snapshot.link.outgoing.read().map(|v| v.rtt_samples);
     let mut rtt_pushed: Option<Instant> = None;
     while subscribed.load(Ordering::Relaxed) {
+        let newer = current.get();
+        if !Arc::ptr_eq(&newer, &context) {
+            context = newer;
+            snapshot = context.snapshot();
+        }
         let mut now = snapshot.status.clone();
         refresh(&mut now, &snapshot.link);
         if last.as_ref().map(steady) != Some(steady(&now)) {
@@ -610,6 +668,104 @@ fn refresh(status: &mut Value, link: &Link) {
         "last_event_ms": Value::Null,
         "permission": permission,
     });
+}
+
+fn discover(context: &Context) -> Value {
+    let paired: Vec<String> = (context.peers)().into_iter().map(|p| p.id).collect();
+    let devices: Vec<Value> = (context.discover)()
+        .into_iter()
+        .map(|f| {
+            let paired = paired.contains(&f.id);
+            json!({"id": f.id, "name": f.name, "os": f.os, "addrs": f.addrs, "paired": paired})
+        })
+        .collect();
+    json!({"devices": devices})
+}
+
+fn pairing_of(context: &Context) -> Result<&Arc<Pairing>, (i64, String)> {
+    context.pairing.as_ref().ok_or_else(|| {
+        (
+            code::UNSUPPORTED,
+            "this daemon cannot pair; start it with --link".into(),
+        )
+    })
+}
+
+fn pair(params: &Value, context: &Context, out: &Sender<String>) -> Answer {
+    let pairing = pairing_of(context)?;
+    let found = (context.discover)();
+    let (ip, known) = if let Some(addr) = params.get("addr") {
+        let ip: IpAddr = addr.as_str().and_then(|a| a.parse().ok()).ok_or_else(|| {
+            (
+                code::INVALID_PARAMS,
+                "\"addr\" must be an IP address".into(),
+            )
+        })?;
+        (ip, found.into_iter().find(|f| f.addrs.contains(&ip)))
+    } else {
+        let id = param(params, "id", Value::as_str)?;
+        let device = found.into_iter().find(|f| f.id == id).ok_or_else(|| {
+            (
+                code::PEER_UNREACHABLE,
+                format!("{id} is not on the LAN right now"),
+            )
+        })?;
+        let ip = *device
+            .addrs
+            .first()
+            .ok_or_else(|| (code::PEER_UNREACHABLE, format!("{id} has no address")))?;
+        (ip, Some(device))
+    };
+    let (out, idle) = (out.clone(), context.mode == "idle");
+    // The code proves who it is; what the LAN said is only shown when it is the same device.
+    let device = move |id: &str| match known.as_ref().filter(|k| k.id == id) {
+        Some(k) => json!({"id": id, "name": k.name, "os": k.os, "addrs": k.addrs}),
+        None => json!({"id": id, "name": null, "os": null, "addrs": [ip]}),
+    };
+    let tell: pairing::Tell = Arc::new(move |event| {
+        let params = match event {
+            Event::Code { code, peer } => json!({
+                "stage": "code",
+                "code": format!("{code:06}"),
+                "peer": device(&peer),
+                "expires_ms": pairing::ANSWER_TIME.as_millis() as u64,
+            }),
+            // An idle daemon starts using the new peer itself; a running one at its restart.
+            Event::Done { peer, .. } => {
+                json!({"stage": "done", "peer": device(&peer), "restart_needed": !idle})
+            }
+            Event::Failed { code, message } => {
+                json!({"stage": "failed", "error": {"code": code, "message": message}})
+            }
+        };
+        push(
+            &out,
+            json!({"jsonrpc": "2.0", "method": "pairing", "params": params}),
+        );
+    });
+    if !pairing.start(ip, tell) {
+        return Err((code::BUSY, "another pairing is running".into()));
+    }
+    Ok(json!({"started": true}))
+}
+
+fn remove(params: &Value, context: &Context) -> Answer {
+    let id = param(params, "id", Value::as_str)?;
+    let Some(dir) = &context.dir else {
+        return Err((code::IO, "no folder for peers.toml on this computer".into()));
+    };
+    let file = dir.join(peers::FILE);
+    let mut peers = Peers::load_from(&file).map_err(|e| (code::IO, format!("{e:#}")))?;
+    let before = peers.0.len();
+    peers.0.retain(|p| p.key.device_id().to_string() != id);
+    let removed = peers.0.len() != before;
+    if removed {
+        peers
+            .save_to(&file)
+            .map_err(|e| (code::IO, format!("{e:#}")))?;
+    }
+    // The running connections end at the next restart (hot reload comes in v1.0).
+    Ok(json!({"removed": removed, "restart_needed": removed && context.mode != "idle"}))
 }
 
 fn peers(context: &Context) -> Vec<Value> {

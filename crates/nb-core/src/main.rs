@@ -14,12 +14,15 @@ use args::Mode;
 use nb_core::config::Config;
 use nb_core::held::Held;
 use nb_core::layout::{Edge, Layout, Side};
-use nb_core::peers::{Peer, Peers};
+use nb_core::pairing::{self, Pairing};
+use nb_core::peers::{self, Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::target::Target;
 use nb_core::{clipboard, ipc, logs, sender, Link};
-use nb_net::{Allow, Announcement, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust};
+use nb_net::{
+    Allow, Announcement, Cancel, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust,
+};
 use nb_platform::{InputInjector, ScreenInfo};
 
 fn main() -> anyhow::Result<()> {
@@ -65,7 +68,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         Mode::Pair(ip) => pair(ip, &config)?,
         Mode::Link(ip) => link(ip, config, &stop)?,
         Mode::Listen { allow, dry_run } => {
-            let identity = identity()?;
+            let identity = Arc::new(identity()?);
             let (trust, allow, discovery) = if allow.is_loopback() {
                 (Trust::Any, Allow::Loopback, None)
             } else {
@@ -82,6 +85,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
                     &config,
                     receiver.link(),
                     discovery.clone(),
+                    None,
                 )
             });
             let _power = watch_power(receiver.link());
@@ -94,13 +98,20 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         }
         Mode::Peer(ip) => {
             let target = Target::choose(ip, &Peers::load()?)?;
-            let identity = identity()?;
+            let identity = Arc::new(identity()?);
             let discovery = target
                 .peer
                 .as_ref()
                 .and_then(|_| announce(&identity, config.port));
             let link = Arc::new(Link::default());
-            let _ui = serve_ui(&identity, "peer", &config, link.clone(), discovery.clone());
+            let _ui = serve_ui(
+                &identity,
+                "peer",
+                &config,
+                link.clone(),
+                discovery.clone(),
+                None,
+            );
             let _power = watch_power(link.clone());
             watch_permission(link.clone());
             control(&identity, &target, discovery, config, None, &link, &stop)?
@@ -115,12 +126,20 @@ type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
 /// Both directions. The receiver has its own thread, so that injecting never waits for
 /// capturing.
 fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
+    let identity = Arc::new(identity()?);
+    let (ui, announced) = if ip.is_none_or(|ip| !ip.is_loopback()) && Peers::load()?.is_empty() {
+        match idle(&identity, &config, stop) {
+            Some(idle) => idle,
+            None => return Ok(()),
+        }
+    } else {
+        (None, None)
+    };
     let target = Target::choose(ip, &Peers::load()?)?;
-    let identity = identity()?;
     let discovery = target
         .peer
         .as_ref()
-        .and_then(|_| announce(&identity, config.port));
+        .and_then(|_| announced.or_else(|| announce(&identity, config.port)));
     let (mut net, mut receiver) = listen(
         &identity,
         target.trust.clone(),
@@ -129,7 +148,14 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         false,
     )?;
     let link = receiver.link();
-    let _ui = serve_ui(&identity, "link", &config, link.clone(), discovery.clone());
+    let _ui = serve_ui(
+        &identity,
+        "link",
+        &config,
+        link.clone(),
+        discovery.clone(),
+        ui,
+    );
     let _power = watch_power(link.clone());
     watch_permission(link.clone());
     let clips = net.clipboard();
@@ -147,6 +173,42 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     })
 }
 
+/// How often an idle daemon looks for a new peer.
+const IDLE_LOOK: Duration = Duration::from_millis(500);
+
+/// Not paired yet: announce this computer and serve the UI, so that the user can pair from
+/// it, or with `--pair` from a terminal; then go on as `--link` with that UI server and
+/// announcement. `None`: stopped first.
+fn idle(
+    identity: &Arc<Identity>,
+    config: &Config,
+    stop: &AtomicBool,
+) -> Option<(Option<UiServer>, Option<Arc<Discovery>>)> {
+    tracing::info!("not paired with any computer yet: pair from the UI, or run --pair");
+    let discovery = announce(identity, config.port);
+    let ui = serve_ui(
+        identity,
+        "idle",
+        config,
+        Arc::default(),
+        discovery.clone(),
+        None,
+    );
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match Peers::load() {
+            Ok(peers) if !peers.is_empty() => break,
+            Ok(_) => {}
+            Err(e) => tracing::warn!("{e:#}"),
+        }
+        std::thread::sleep(IDLE_LOOK);
+    }
+    tracing::info!("paired; starting as --link");
+    Some((ui, discovery))
+}
+
 /// Where the other computer is, from layout.toml; read once, when the daemon starts.
 fn peer_side() -> Side {
     static SIDE: std::sync::OnceLock<Side> = std::sync::OnceLock::new();
@@ -162,30 +224,62 @@ fn peer_side() -> Side {
 }
 
 /// Stops the UI server when dropped.
-struct UiServer(Arc<AtomicBool>);
+struct UiServer {
+    stop: Arc<AtomicBool>,
+    current: Arc<ipc::Current>,
+}
 
 impl Drop for UiServer {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
 /// Serve the UI (docs/IPC.md). The daemon works without it, so a failure is only a warning.
+/// `ui`: the server an idle daemon runs already; its UIs carry on with the new state.
 fn serve_ui(
-    identity: &Identity,
+    identity: &Arc<Identity>,
     mode: &'static str,
     config: &Config,
     link: Arc<Link>,
     discovery: Option<Arc<Discovery>>,
+    ui: Option<UiServer>,
 ) -> Option<UiServer> {
-    let endpoint = ipc::endpoint()?;
-    let listener = match ipc::bind(&endpoint) {
-        Ok(listener) => listener,
-        Err(e) => {
-            tracing::warn!("the UI cannot connect to this daemon: {e}");
-            return None;
-        }
+    let me = identity.device_id().to_string();
+    let found = discovery.clone();
+    let discover = move || {
+        let Some(discovery) = &found else {
+            return Vec::new();
+        };
+        discovery
+            .peers()
+            .into_iter()
+            .filter(|p| p.id != me)
+            .map(|p| {
+                let mut addrs: Vec<IpAddr> = Vec::new();
+                for ip in p.addrs.iter().map(|a| a.ip()) {
+                    if !addrs.contains(&ip) {
+                        addrs.push(ip);
+                    }
+                }
+                addrs.sort_by_key(|ip| !ip.is_ipv4());
+                ipc::Found {
+                    id: p.id,
+                    name: p.name,
+                    os: p.os,
+                    addrs,
+                }
+            })
+            .collect()
     };
+    let port = pairing::port(config.port);
+    let pairing = Pairing::new(
+        identity.clone(),
+        port,
+        port,
+        nb_core::config::dir().map(|dir| dir.join(peers::FILE)),
+        Box::new(|| {}),
+    );
     let peers = move || {
         let paired = Peers::load().map(|p| p.0).unwrap_or_default();
         paired
@@ -219,11 +313,26 @@ fn serve_ui(
         dir: nb_core::config::dir(),
         peers: Box::new(peers),
         displays: Box::new(|| platform::Screens.displays()),
+        discover: Box::new(discover),
+        pairing: Some(pairing),
+    };
+    if let Some(ui) = ui {
+        ui.current.replace(context);
+        return Some(ui);
+    }
+    let endpoint = ipc::endpoint()?;
+    let listener = match ipc::bind(&endpoint) {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::warn!("the UI cannot connect to this daemon: {e}");
+            return None;
+        }
     };
     let stop = Arc::new(AtomicBool::new(false));
-    ipc::serve(listener, Arc::new(context), stop.clone());
+    let current = ipc::Current::new(context);
+    ipc::serve(listener, current.clone(), stop.clone());
     tracing::info!(%endpoint, "the UI can connect");
-    Some(UiServer(stop))
+    Some(UiServer { stop, current })
 }
 
 /// Without it the heartbeat still notices the sleep, only later.
@@ -424,21 +533,19 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// How long the other computer has to start pairing too.
-const PAIR_TIME: Duration = Duration::from_secs(120);
-/// How long both users have to compare the code and answer, once it is shown.
-const ANSWER_TIME: Duration = Duration::from_secs(120);
-
 fn pair(ip: IpAddr, config: &Config) -> anyhow::Result<()> {
+    use pairing::{ANSWER_TIME, PAIR_TIME};
     let identity = identity()?;
-    let peer = SocketAddr::from((ip, config.port));
-    println!("Pairing with {peer}. Run `nexora-bridge-daemon --pair <this computer's IP>` on the other computer now.");
+    let port = pairing::port(config.port);
+    let peer = SocketAddr::from((ip, port));
+    println!("Pairing with {ip}. On the other computer, pair with this one from the Nexora Bridge window, or run `nexora-bridge-daemon --pair <this computer's IP>`, now.");
     let paired = nb_net::pair(
         &identity,
-        config.port,
+        port,
         peer,
         PAIR_TIME,
         ANSWER_TIME,
+        &Cancel::default(),
         |code, id| {
             println!();
             println!("    Code: {code}");

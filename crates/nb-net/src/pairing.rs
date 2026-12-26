@@ -9,6 +9,7 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nb_protocol::PROTO_VERSION;
@@ -16,6 +17,7 @@ use quinn::{
     Connection, ConnectionError, Endpoint, ReadError, ReadExactError, RecvStream, SendStream,
     VarInt,
 };
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout_at, Instant};
 
 use crate::identity::{DeviceId, Identity, CERT_NAME};
@@ -56,8 +58,22 @@ impl fmt::Display for Code {
     }
 }
 
+/// Ends a pairing that is still looking for the other computer. Once the code shows, the
+/// answer ends it: a no.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<Notify>);
+
+impl Cancel {
+    /// Also works when called before the pairing starts.
+    pub fn cancel(&self) {
+        self.0.notify_one();
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
+    #[error("pairing was cancelled on this computer")]
+    Cancelled,
     #[error("no connection to {0} in time: is the other computer running --pair too?")]
     NoConnection(SocketAddr),
     #[error("the other computer runs another version of Nexora Bridge: update both")]
@@ -97,6 +113,7 @@ pub fn pair<F>(
     peer: SocketAddr,
     time_limit: Duration,
     answer_time: Duration,
+    cancel: &Cancel,
     confirm: F,
 ) -> Result<Paired, PairError>
 where
@@ -105,14 +122,12 @@ where
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(pair_async(
-        identity,
-        port,
-        peer,
-        time_limit,
-        answer_time,
-        confirm,
-    ))
+    runtime.block_on(async {
+        tokio::select! {
+            result = pair_async(identity, port, peer, time_limit, answer_time, confirm) => result,
+            () = cancel.0.notified() => Err(PairError::Cancelled),
+        }
+    })
 }
 
 async fn pair_async<F>(
@@ -339,11 +354,19 @@ mod tests {
                 let id = Identity::ephemeral().unwrap();
                 let key = PeerKey(id.public_key().try_into().unwrap());
                 let peer = (LOCAL, peer).into();
-                let result = pair(&id, port, peer, LIMIT, side.answer_time, move |code, _| {
-                    shown.lock().unwrap().push(code);
-                    std::thread::sleep(side.after);
-                    side.yes
-                });
+                let result = pair(
+                    &id,
+                    port,
+                    peer,
+                    LIMIT,
+                    side.answer_time,
+                    &Cancel::default(),
+                    move |code, _| {
+                        shown.lock().unwrap().push(code);
+                        std::thread::sleep(side.after);
+                        side.yes
+                    },
+                );
                 (key, result)
             })
         };
@@ -416,11 +439,28 @@ mod tests {
         let id = Identity::ephemeral().unwrap();
         let limit = Duration::from_millis(800);
         let peer = (LOCAL, pb).into();
-        let result = pair(&id, pa, peer, limit, LIMIT, |_, _| true);
+        let result = pair(&id, pa, peer, limit, LIMIT, &Cancel::default(), |_, _| true);
         assert!(
             matches!(result, Err(PairError::NoConnection(_))),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn a_cancelled_search_ends_at_once() {
+        let (pa, pb) = ports();
+        let id = Identity::ephemeral().unwrap();
+        let cancel = Cancel::default();
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            c.cancel();
+        });
+        let started = std::time::Instant::now();
+        let peer = (LOCAL, pb).into();
+        let result = pair(&id, pa, peer, LIMIT, LIMIT, &cancel, |_, _| true);
+        assert!(matches!(result, Err(PairError::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
