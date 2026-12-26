@@ -12,6 +12,14 @@ extern "C" {}
 
 /// `NSPasteboardTypeString`.
 const TEXT: &str = "public.utf8-plain-text";
+/// `NSPasteboardTypePNG` and `NSPasteboardTypeTIFF`: screenshots and most apps put one of
+/// them, often both.
+const PNG: &str = "public.png";
+const TIFF: &str = "public.tiff";
+/// A copied file in Finder: its icon comes along as an image, which is not what was copied.
+const FILE: &str = "public.file-url";
+/// `NSBitmapImageFileTypePNG`.
+const PNG_FILE_TYPE: usize = 4;
 /// Set by password managers and similar programs: do not show or sync this item
 /// (<http://nspasteboard.org>).
 const LEAVE_ALONE: [&str; 2] = [
@@ -87,16 +95,7 @@ impl Clipboard for MacClipboard {
     fn read_text(&mut self) -> Result<Option<String>> {
         autoreleasepool(|_| {
             let board = self.pasteboard()?;
-            // SAFETY: `board` is a valid NSPasteboard; `types` returns an NSArray of
-            // NSString, or nil when the pasteboard is empty.
-            let types: Option<Retained<AnyObject>> = unsafe { msg_send![&*board, types] };
-            let Some(types) = types else {
-                return Ok(None);
-            };
-            if strings(&types)
-                .iter()
-                .any(|t| LEAVE_ALONE.contains(&t.as_str()))
-            {
+            if types(&board).is_none_or(|t| leave_alone(&t)) {
                 return Ok(None);
             }
             let kind = ns_string(TEXT)?;
@@ -104,6 +103,63 @@ impl Clipboard for MacClipboard {
             let text: Option<Retained<AnyObject>> =
                 unsafe { msg_send![&*board, stringForType: &*kind] };
             Ok(text.map(|t| rust_string(&t)))
+        })
+    }
+
+    fn read_png(&mut self) -> Result<Option<Vec<u8>>> {
+        autoreleasepool(|_| {
+            let board = self.pasteboard()?;
+            let Some(types) = types(&board) else {
+                return Ok(None);
+            };
+            if leave_alone(&types) || types.iter().any(|t| t == FILE) {
+                return Ok(None);
+            }
+            if let Some(png) = data(&board, PNG)? {
+                return Ok(Some(bytes(&png)));
+            }
+            let Some(tiff) = data(&board, TIFF)? else {
+                return Ok(None);
+            };
+            let rep = bitmap(&tiff)?;
+            let empty: Retained<AnyObject> = {
+                // SAFETY: a class method without arguments that returns an empty NSDictionary.
+                let d: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![class!(NSDictionary), dictionary] };
+                d.ok_or_else(|| PlatformError::Os("no NSDictionary".into()))?
+            };
+            // SAFETY: `rep` is a valid NSBitmapImageRep; the file type is the PNG constant and
+            // the properties an empty dictionary. The result is NSData or nil.
+            let png: Option<Retained<AnyObject>> = unsafe {
+                msg_send![&*rep, representationUsingType: PNG_FILE_TYPE, properties: &*empty]
+            };
+            png.map(|p| Some(bytes(&p)))
+                .ok_or_else(|| PlatformError::Os("could not turn the TIFF into a PNG".into()))
+        })
+    }
+
+    fn write_png(&mut self, png: &[u8]) -> Result<()> {
+        autoreleasepool(|_| {
+            let board = self.pasteboard()?;
+            let png = ns_data(png)?;
+            let rep = bitmap(&png)?;
+            // SAFETY: `rep` is a valid NSBitmapImageRep; the result is NSData or nil.
+            let tiff: Option<Retained<AnyObject>> = unsafe { msg_send![&*rep, TIFFRepresentation] };
+            let tiff = tiff.ok_or_else(|| PlatformError::Os("could not make a TIFF".into()))?;
+            let (png_kind, tiff_kind) = (ns_string(PNG)?, ns_string(TIFF)?);
+            // SAFETY: `board` is a valid NSPasteboard; both data objects and both type
+            // strings are valid. `clearContents` returns the new change count, not needed.
+            let written: bool = unsafe {
+                let _: isize = msg_send![&*board, clearContents];
+                let a: bool = msg_send![&*board, setData: &*png, forType: &*png_kind];
+                let b: bool = msg_send![&*board, setData: &*tiff, forType: &*tiff_kind];
+                a && b
+            };
+            if written {
+                Ok(())
+            } else {
+                Err(PlatformError::Os("the pasteboard refused the image".into()))
+            }
         })
     }
 
@@ -124,6 +180,60 @@ impl Clipboard for MacClipboard {
             }
         })
     }
+}
+
+/// The types on the pasteboard, or `None` when it is empty.
+fn types(board: &AnyObject) -> Option<Vec<String>> {
+    // SAFETY: `board` is a valid NSPasteboard; `types` returns an NSArray of NSString, or nil
+    // when the pasteboard is empty.
+    let types: Option<Retained<AnyObject>> = unsafe { msg_send![board, types] };
+    types.map(|t| strings(&t))
+}
+
+/// Marked by a password manager or similar program as not to be synced.
+fn leave_alone(types: &[String]) -> bool {
+    types.iter().any(|t| LEAVE_ALONE.contains(&t.as_str()))
+}
+
+/// The NSData of one type, if the pasteboard has it.
+fn data(board: &AnyObject, kind: &str) -> Result<Option<Retained<AnyObject>>> {
+    let kind = ns_string(kind)?;
+    // SAFETY: `board` is a valid NSPasteboard and `kind` a valid NSString; the result is
+    // NSData or nil.
+    Ok(unsafe { msg_send![board, dataForType: &*kind] })
+}
+
+/// An NSBitmapImageRep read from PNG or TIFF data.
+fn bitmap(data: &AnyObject) -> Result<Retained<AnyObject>> {
+    // SAFETY: `data` is a valid NSData; the class method returns a bitmap or nil when the
+    // data is not an image it reads.
+    let rep: Option<Retained<AnyObject>> =
+        unsafe { msg_send![class!(NSBitmapImageRep), imageRepWithData: data] };
+    rep.ok_or_else(|| PlatformError::Os("not an image".into()))
+}
+
+/// An NSData with a copy of `bytes`.
+fn ns_data(bytes: &[u8]) -> Result<Retained<AnyObject>> {
+    // SAFETY: the pointer and length describe `bytes`, which outlives the call; NSData copies
+    // them.
+    let data: Option<Retained<AnyObject>> = unsafe {
+        msg_send![class!(NSData), dataWithBytes: bytes.as_ptr().cast::<c_void>(), length: bytes.len()]
+    };
+    data.ok_or_else(|| PlatformError::Os("could not make an NSData".into()))
+}
+
+/// A copy of the bytes of an NSData.
+fn bytes(data: &AnyObject) -> Vec<u8> {
+    // SAFETY: `data` is a valid NSData; `length` returns its size.
+    let len: usize = unsafe { msg_send![data, length] };
+    if len == 0 {
+        return Vec::new();
+    }
+    // SAFETY: as above; `bytes` points to `len` readable bytes while `data` lives, and they
+    // are copied before it can go away.
+    let ptr: *const c_void = unsafe { msg_send![data, bytes] };
+    // SAFETY: `ptr` is non-null for a non-empty NSData and valid for `len` bytes.
+    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec()
 }
 
 /// An NSString with the same UTF-8 bytes, NUL characters included.
@@ -260,6 +370,87 @@ mod tests {
             name: b.name.clone(),
         };
         assert_eq!(b2.read_text().unwrap(), None);
+        b.release();
+    }
+
+    /// A 3×2 RGBA PNG: a red, a green and a half-transparent blue column.
+    const SMALL_PNG: [u8; 77] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x9d,
+        0x74, 0x66, 0x1a, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x0c, 0x19, 0xfe, 0x37, 0x30, 0x20, 0x73, 0x00, 0x8e, 0x13, 0x0a,
+        0xf7, 0xb6, 0xd3, 0xd4, 0x50, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+        0x60, 0x82,
+    ];
+
+    fn size(png: &[u8]) -> (isize, isize) {
+        autoreleasepool(|_| {
+            let rep = bitmap(&ns_data(png).unwrap()).unwrap();
+            // SAFETY: `rep` is a valid NSBitmapImageRep; both return an NSInteger.
+            unsafe { (msg_send![&*rep, pixelsWide], msg_send![&*rep, pixelsHigh]) }
+        })
+    }
+
+    /// Put one item of the given types, each with the same data.
+    fn put(b: &MacClipboard, kinds: &[&str], data: &[u8]) {
+        autoreleasepool(|_| {
+            let pb = b.pasteboard().unwrap();
+            let kinds: Vec<_> = kinds.iter().map(|k| ns_string(k).unwrap()).collect();
+            let ptrs: Vec<*const AnyObject> = kinds.iter().map(Retained::as_ptr).collect();
+            let data = ns_data(data).unwrap();
+            // SAFETY: `ptrs` holds valid NSStrings for the array; `pb` is a valid NSPasteboard
+            // and `data` a valid NSData.
+            unsafe {
+                let array: Option<Retained<AnyObject>> =
+                    msg_send![class!(NSArray), arrayWithObjects: ptrs.as_ptr(), count: ptrs.len()];
+                let _: isize = msg_send![&*pb, declareTypes: &*array.unwrap(), owner: std::ptr::null::<AnyObject>()];
+                for kind in &kinds {
+                    let ok: bool = msg_send![&*pb, setData: &*data, forType: &**kind];
+                    assert!(ok);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_png_round_trips_with_a_tiff_beside_it() {
+        let mut b = board();
+        let before = b.change_count();
+        b.write_png(&SMALL_PNG).unwrap();
+        assert_ne!(b.change_count(), before);
+        let types = autoreleasepool(|_| types(&b.pasteboard().unwrap())).unwrap();
+        assert!(types.iter().any(|t| t == PNG) && types.iter().any(|t| t == TIFF));
+        assert_eq!(b.read_png().unwrap().as_deref(), Some(&SMALL_PNG[..]));
+        // Text written later replaces the image.
+        b.write_text("after").unwrap();
+        assert_eq!(b.read_png().unwrap(), None);
+        b.release();
+    }
+
+    #[test]
+    fn a_tiff_alone_becomes_a_png() {
+        let mut b = board();
+        let tiff = autoreleasepool(|_| {
+            let rep = bitmap(&ns_data(&SMALL_PNG).unwrap()).unwrap();
+            // SAFETY: `rep` is a valid NSBitmapImageRep; the result is NSData.
+            let tiff: Option<Retained<AnyObject>> = unsafe { msg_send![&*rep, TIFFRepresentation] };
+            bytes(&tiff.unwrap())
+        });
+        put(&b, &[TIFF], &tiff);
+        let png = b.read_png().unwrap().unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(size(&png), (3, 2));
+        b.release();
+    }
+
+    #[test]
+    fn concealed_images_and_file_icons_are_left_alone() {
+        let mut b = board();
+        put(&b, &[PNG, LEAVE_ALONE[0]], &SMALL_PNG);
+        assert_eq!(b.read_png().unwrap(), None);
+        put(&b, &[PNG, FILE], &SMALL_PNG);
+        assert_eq!(b.read_png().unwrap(), None);
+        assert!(b.write_png(b"not a png").is_err());
         b.release();
     }
 }
