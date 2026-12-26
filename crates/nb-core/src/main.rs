@@ -315,6 +315,7 @@ fn serve_ui(
         displays: Box::new(|| platform::Screens.displays()),
         discover: Box::new(discover),
         pairing: Some(pairing),
+        diag: Default::default(),
     };
     if let Some(ui) = ui {
         ui.current.replace(context);

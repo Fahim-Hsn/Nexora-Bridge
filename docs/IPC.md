@@ -170,11 +170,11 @@ No params. Runs the health checks one after the other. Result at once: `{"starte
 {"method": "diag", "params": {"done": true}}
 ```
 
-Checks, in this order: `peer_found`, `connection` (detail has rtt p50/p95/p99), `packet_loss`, `input_capture` (time since the last event), `permissions` (macOS), `firewall` (Windows). `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `restart_daemon`. Errors: `busy`.
+Checks, in this order: `peer_found`, `connection` (collects round trips for 5 s; detail has p50/p95/p99, `warn` above 10 ms), `packet_loss` (`skipped` in v0.6: not measured yet), `input_capture` (time since the last event; `warn` after 60 s quiet), `permissions` (macOS), `firewall` (Windows: `fail` when this computer reaches the other but not the other way round). A run takes about 6 s. `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `restart_daemon`. Errors: `busy`.
 
 ### diag.export
 
-Params: `{"path": "<folder>"}`. Writes `nexora-bridge-diag-<date>.zip` there: the logs, the crash reports, `config.toml`, `layout.toml`, the device IDs from `peers.toml` (no keys) and the last `diag.run`. Result: `{"file": "<full path>"}`. Errors: `io`.
+Params: `{"path": "<folder>"}`. Writes `nexora-bridge-diag-<date>-<time>.zip` (UTC) there: the logs and crash reports, `config.toml`, `layout.toml`, `peers.json` with the device IDs and addresses from `peers.toml` (no keys) and `diag.json` with the version and the last `diag.run`. Result: `{"file": "<full path>"}`. Errors: `invalid_params`, `io`.
 
 ### control.switch
 

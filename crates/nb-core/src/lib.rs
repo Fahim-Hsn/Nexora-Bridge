@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod diag;
 pub mod held;
 pub mod ipc;
 pub mod layout;
@@ -15,7 +16,7 @@ pub mod session;
 pub mod status;
 pub mod target;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -54,6 +55,8 @@ pub struct Link {
     pub locked: AtomicBool,
     /// A switch the UI asked for and the router has not done yet: one of [`Switch`].
     pub switch: AtomicU8,
+    /// [`status::uptime_ms`] + 1 at the last captured input event; 0: none yet.
+    pub last_input: AtomicU64,
 }
 
 /// What the UI can ask the router for, see [`Link::switch`].
@@ -76,6 +79,20 @@ impl Switch {
 }
 
 impl Link {
+    /// On the input path: one atomic store.
+    pub(crate) fn input_seen(&self) {
+        self.last_input
+            .store(status::uptime_ms() + 1, Ordering::Relaxed);
+    }
+
+    /// Milliseconds since the last captured input event.
+    pub fn last_input_age_ms(&self) -> Option<u64> {
+        match self.last_input.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(status::uptime_ms().saturating_sub(at - 1)),
+        }
+    }
+
     /// Control leaves this computer, and its clipboard goes along. Never waits.
     pub(crate) fn leaving(&self, way: Leaving) {
         if let Some(clipboard) = self.clipboard.get() {

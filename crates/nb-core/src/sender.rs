@@ -122,6 +122,7 @@ pub fn run(
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
         match events.recv_deadline(wake) {
             Ok(event) => {
+                link.input_seen();
                 let out = &mut |a| perform(a, net, capture, link);
                 // May have changed during the wait.
                 router.set_controlled(link.controlled.load(Ordering::SeqCst), out);
