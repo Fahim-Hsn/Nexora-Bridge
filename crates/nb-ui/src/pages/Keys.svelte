@@ -1,5 +1,6 @@
 <script lang="ts">
   // Return hotkeys, modifier remapping and the clipboard limit: config.toml without editing it.
+  import RestartButton from "../components/RestartButton.svelte";
   import { live } from "../lib/state.svelte";
   import { describe, type Config } from "../lib/ipc";
 
@@ -7,6 +8,7 @@
   let saved = $state<Config | null>(null);
   let error = $state("");
   let notice = $state("");
+  let restart = $state(false);
   let recording = $state(false);
 
   $effect(() => {
@@ -53,10 +55,12 @@
   async function save() {
     if (!config) return;
     error = notice = "";
+    restart = false;
     try {
       const r = await live.daemon!.call("config.set", config);
       saved = structuredClone($state.snapshot(config)) as Config;
-      notice = r.restart_needed.length ? "Saved. Restart the daemon to use the new settings." : "Saved.";
+      restart = r.restart_needed.length > 0;
+      notice = restart ? "Saved. Restart Nexora Bridge to use the new settings." : "Saved.";
     } catch (e) {
       error = describe(e);
     }
@@ -113,6 +117,7 @@
   <section class="pad save">
     {#if error}<p class="error">{error}</p>{/if}
     {#if notice}<p class="ok">{notice}</p>{/if}
+    {#if restart}<RestartButton done={() => { restart = false; notice = ""; }} />{/if}
     <button class="btn primary" disabled={!dirty} onclick={save}>Save</button>
   </section>
 {:else if error}

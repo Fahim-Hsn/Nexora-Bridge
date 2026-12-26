@@ -187,6 +187,10 @@ Params: `{"to": "peer"}` or `{"to": "local"}`. Moves control as if the cursor ha
 
 Params: `{"locked": true}` or `{"locked": false}`. While locked, the cursor does not cross the edge; the return hotkeys and `control.switch` still work. Not saved: a restart unlocks. Result: `{"ok": true}`. Errors: `invalid_params`.
 
+### daemon.stop
+
+No params. Ends the daemon as Ctrl+C does: control comes back and every held key is released. Result: `{"ok": true}`, then the connection closes. The window starts a daemon itself: `nexora-bridge-daemon --link` from its own folder.
+
 ### clipboard.get
 
 No params. Result: `{"enabled": true, "limit_mb": 50, "recent": [<clipboard notification params>, …]}`: the last 20 contents that crossed, newest first, kept in memory only. `enabled` is false when `clipboard_mb` is 0 or the sync is paused; `status.clipboard.enabled` is the same.

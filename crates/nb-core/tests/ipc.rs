@@ -150,6 +150,7 @@ fn context(
         pairing,
         other_kvm: Box::new(|| Some(vec!["Barrier"])),
         diag: Default::default(),
+        stop: Arc::default(),
     }
 }
 
@@ -297,6 +298,19 @@ fn set_rtt(link: &Link, rtt_us: u64) {
 fn a_second_daemon_cannot_take_the_endpoint() {
     let d = daemon();
     assert!(ipc::bind(&d.endpoint).is_err());
+}
+
+#[test]
+fn the_ui_stops_the_daemon() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    let stop = d.current.get().stop.clone();
+    assert!(!stop.load(Ordering::Relaxed));
+    assert_eq!(
+        result(ui.call("daemon.stop", Value::Null).unwrap()),
+        json!({"ok": true})
+    );
+    assert!(stop.load(Ordering::Relaxed));
 }
 
 #[test]

@@ -29,3 +29,17 @@ export async function trayState(link: string): Promise<void> {
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("tray_state", { link });
 }
+
+/** Start the daemon that lies next to the app. Rejects with the reason as text. */
+export async function startDaemon(): Promise<void> {
+  if (!inTauri()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("daemon_start");
+}
+
+/** Stop the daemon and start it again. Rejects with the reason as text. */
+export async function restartDaemon(): Promise<void> {
+  if (!inTauri()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("daemon_restart");
+}

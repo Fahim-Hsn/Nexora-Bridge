@@ -67,7 +67,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         );
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = stop_flag();
     let s = stop.clone();
     ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
 
@@ -126,6 +126,12 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     Ok(())
+}
+
+/// Ends the daemon when set: by Ctrl+C, by the UI, or when one half of it fails.
+fn stop_flag() -> Arc<AtomicBool> {
+    static STOP: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+    STOP.get_or_init(Arc::default).clone()
 }
 
 type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
@@ -324,6 +330,7 @@ fn serve_ui(
         pairing: Some(pairing),
         other_kvm: Box::new(platform::other_kvm),
         diag: Default::default(),
+        stop: stop_flag(),
     };
     if let Some(ui) = ui {
         ui.current.replace(context);

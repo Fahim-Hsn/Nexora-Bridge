@@ -113,6 +113,8 @@ pub struct Context {
     /// Other mouse and keyboard sharing programs that run now. `None`: it cannot tell.
     pub other_kvm: Box<dyn Fn() -> Option<Vec<&'static str>> + Send + Sync>,
     pub diag: crate::diag::Diag,
+    /// Set by `daemon.stop`; the daemon then ends as after Ctrl+C.
+    pub stop: Arc<AtomicBool>,
 }
 
 /// The context the server answers from. An idle daemon replaces it once it has paired, and
@@ -433,6 +435,11 @@ fn call(
             serde_json::to_value(context.config().settings()).map_err(|e| (code::IO, e.to_string()))
         }
         "config.set" => set_config(params, context),
+        "daemon.stop" => {
+            tracing::info!("the UI asked the daemon to stop");
+            context.stop.store(true, Ordering::Relaxed);
+            Ok(json!({"ok": true}))
+        }
         "control.switch" => switch(params, context),
         "control.lock" => {
             let locked = param(params, "locked", Value::as_bool)?;

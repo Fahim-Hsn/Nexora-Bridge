@@ -48,17 +48,25 @@ impl Ipc {
     }
 
     /// Keep a connection on a thread of its own. `notify(method, params)` gets every
-    /// notification, `connection(up)` every change.
+    /// notification, `connection(up)` every change. `missing()` runs once if there is no daemon
+    /// at the start.
     pub fn run(
         self: &Arc<Self>,
         notify: impl Fn(&str, Value) + Send + 'static,
         connection: impl Fn(bool) + Send + 'static,
+        missing: impl FnOnce() + Send + 'static,
     ) {
         let ipc = self.clone();
+        let mut missing = Some(missing);
         std::thread::Builder::new()
             .name("ipc".into())
             .spawn(move || loop {
-                let Some(stream) = endpoint().and_then(|e| connect(&e).ok()) else {
+                let stream = endpoint().and_then(|e| connect(&e).ok());
+                let missing = missing.take();
+                let Some(stream) = stream else {
+                    if let Some(missing) = missing {
+                        missing();
+                    }
                     std::thread::sleep(RETRY);
                     continue;
                 };

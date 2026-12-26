@@ -1,6 +1,7 @@
 <script lang="ts">
   // The monitors as tiles with their real proportions. Drag the other computer's screens to
   // the side where it really stands; they snap to the left or right edge, which then glows.
+  import RestartButton from "../components/RestartButton.svelte";
   import { live } from "../lib/state.svelte";
   import { describe, type Layout, type Os, type Screen } from "../lib/ipc";
 
@@ -127,6 +128,7 @@
         Restart the bridge on this computer to use the new side. On {peerName}, put this computer on the
         {layout.peer_side === "right" ? "left" : "right"}.
       </p>
+      <RestartButton done={() => (restart = false)} />
     {/if}
     <p class="hint">Top, bottom and several monitors per computer come with version 1.0.</p>
   {:else if error}
