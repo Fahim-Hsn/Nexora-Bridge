@@ -197,6 +197,9 @@
 
   .dir-label {
     color: var(--c-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .dir-state {
@@ -220,6 +223,8 @@
   .facts {
     display: flex;
     justify-content: space-between;
+    gap: var(--sp-3);
+    white-space: nowrap;
     padding-top: var(--sp-3);
     color: var(--c-text-muted);
   }
@@ -235,7 +240,17 @@
     gap: var(--sp-3);
   }
 
+  /* A long computer name is cut, not wrapped out of the button. */
+  .actions .btn {
+    min-width: 0;
+    padding: 0 var(--sp-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .lock {
+    flex: none;
     display: flex;
     align-items: center;
     gap: var(--sp-2);

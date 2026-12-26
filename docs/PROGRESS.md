@@ -62,7 +62,7 @@ Current branch: feat/v0.6-ui
 - [x] [any] The window starts the daemon — `src-tauri/src/daemon.rs`: at its start if none answers, with the Start button on the Bridge page, and "Restart now" where a change needs it (Devices, Layout, Keys); Restart and Stop in the tray; new IPC method `daemon.stop`. On the PC (windows-gnu build, the app, the daemon and `WebView2Loader.dll` in one folder): the app opened with no daemon running and started it without a console. A restart from the app works there too (PC log 14:39:00 UTC: stopped cleanly and running again within 0.2 s). Not tried yet: the Start button and Stop in the tray; on the Mac clippy and the tests pass, the real app is still to be tried
 - [x] [any] Screenshots of every screen in both themes in `docs/ui/` — 22 pictures from the fake daemon at 420×640, browser rendering (no window frame)
 - [x] 🧑 A new user sets up in 2 minutes without touching config files — Fahim, 2026-12-26, with the apps only, after Forget on both computers: works. PC log (UTC): both daemons ready 14:38:30, pairing started 14:39:47, paired 14:39:57, linked 14:39:58, first switch to the Mac 14:40:02, so 1 min 32 s. Installing is not part of it (the files were already in place; the installer is v1.0), and Fahim knows the project, so somebody new to it has not tried yet
-- [ ] 🧑 Fahim approves the look from the `docs/ui/` screenshots
+- [ ] 🧑 Fahim approves the look from the `docs/ui/` screenshots — on real Windows the scrollbar, wrapped text and the name shown twice are fixed (2026-12-26, seen in the app on the PC); `?pc` in the fake daemon shows the pages as the PC sees them. The pictures in `docs/ui/` are from the Mac side
 
 ## Waiting for Fahim
 The v0.5 gate has passed; merge the v0.5 pull request.

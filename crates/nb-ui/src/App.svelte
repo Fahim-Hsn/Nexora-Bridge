@@ -24,13 +24,16 @@
   // On macOS the window has no title bar; the traffic lights sit over this header.
   const mac = navigator.userAgent.includes("Mac") && "__TAURI_INTERNALS__" in window;
 
+  // Windows has its own title bar with the app's name, and scrollbars that take up space.
+  const windows = navigator.userAgent.includes("Windows");
+
   live.start();
   $effect(() => {
     trayState(live.link);
   });
 
   const titles: Record<Page, string> = {
-    bridge: "Nexora Bridge",
+    bridge: windows ? "Bridge" : "Nexora Bridge",
     devices: "Devices",
     layout: "Layout",
     keys: "Keys",
@@ -48,7 +51,7 @@
     </button>
   </header>
 
-  <main>
+  <main class={{ windows }}>
     {#if page === "bridge"}
       <Bridge go={(p: Page) => (page = p)} />
     {:else if page === "devices"}
@@ -117,6 +120,24 @@
   main {
     overflow-y: auto;
     overflow-x: hidden;
+  }
+
+  /* A thin bar over the empty margin of the page: the content keeps its full width. */
+  main.windows::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  main.windows::-webkit-scrollbar-thumb {
+    background: var(--c-hairline);
+    border-radius: 3px;
+  }
+
+  main.windows::-webkit-scrollbar-thumb:hover {
+    background: var(--c-text-faint);
+  }
+
+  main.windows > :global(*) {
+    width: 100vw;
   }
 
   nav {
