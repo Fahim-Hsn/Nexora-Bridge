@@ -176,7 +176,7 @@ pub trait Permissions { fn check(&self) -> Vec<PermStatus>; fn open_settings(&se
 | Keyboard capture | `SetWindowsHookExW(WH_KEYBOARD_LL)` | `CGEventTapCreate` (keyDown, keyUp, flagsChanged) |
 | Mouse capture | `WH_MOUSE_LL` + Raw Input (`WM_INPUT`) for relative deltas | `CGEventTap`, `kCGMouseEventDeltaX/Y` fields |
 | Blocking local events (grab) | return `1` from the hook | return `NULL` from the tap callback |
-| Holding the cursor in remote mode | `ClipCursor` + `SetCursorPos` to the center | `CGAssociateMouseAndMouseCursorPosition(false)` + hide the cursor |
+| Holding the cursor in remote mode | The hook swallows every movement; the cursor is never moved during a grab (DECISIONS 2026-12-26) | `CGAssociateMouseAndMouseCursorPosition(false)` + hide the cursor |
 | Keyboard inject | `SendInput` + `KEYEVENTF_SCANCODE` | `CGEventCreateKeyboardEvent` + `CGEventPost(kCGHIDEventTap)` |
 | Mouse inject | `SendInput` (`MOUSEEVENTF_MOVE` / `ABSOLUTE`) | `CGEventCreateMouseEvent`, `CGWarpMouseCursorPosition` |
 | Scroll | `MOUSEEVENTF_WHEEL` / `HWHEEL` (120 = one notch) | `CGEventCreateScrollWheelEvent2` (pixel unit) |
