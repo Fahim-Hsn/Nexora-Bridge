@@ -7,6 +7,8 @@
 
 mod daemon;
 mod ipc;
+#[cfg(target_os = "macos")]
+mod launchd;
 mod system;
 
 use std::sync::Arc;

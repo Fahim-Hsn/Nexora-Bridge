@@ -108,6 +108,10 @@ fn launch(ipc: &Ipc) -> io::Result<()> {
     if let Some(result) = task::start(ipc) {
         return result;
     }
+    #[cfg(target_os = "macos")]
+    if crate::launchd::ensure_installed()? {
+        return crate::launchd::start(ipc);
+    }
     settle(spawn()?, ipc)
 }
 
