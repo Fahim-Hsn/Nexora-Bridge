@@ -78,6 +78,22 @@
     rate={live.rate} />
 </section>
 
+{#if s?.input.permission === "missing"}
+  <section class="pad">
+    <button class="notice" onclick={() => go("diag")}>
+      macOS does not let Nexora Bridge read or move the mouse yet. Open the health check to fix it.
+    </button>
+  </section>
+{/if}
+
+{#if s?.other_kvm?.length}
+  <section class="pad">
+    <p class="notice">
+      {s.other_kvm.join(" and ")} {s.other_kvm.length > 1 ? "are" : "is"} running too and can disturb the mouse at the edge. Quit {s.other_kvm.length > 1 ? "them" : "it"} while you use Nexora Bridge.
+    </p>
+  </section>
+{/if}
+
 {#if live.link === "unpaired"}
   <section class="pad">
     <p class="lead">Pair once with the other computer. After that they find each other by themselves, even when an address changes.</p>
@@ -127,21 +143,6 @@
   </section>
 {/if}
 
-{#if s?.input.permission === "missing"}
-  <section class="pad">
-    <button class="notice" onclick={() => go("diag")}>
-      macOS does not let Nexora Bridge read or move the mouse yet. Open the health check to fix it.
-    </button>
-  </section>
-{/if}
-
-{#if s?.other_kvm?.length}
-  <section class="pad">
-    <p class="notice">
-      {s.other_kvm.join(" and ")} is running too and can disturb the mouse at the edge. Quit it while you use Nexora Bridge.
-    </p>
-  </section>
-{/if}
 
 <style>
   .hero {
