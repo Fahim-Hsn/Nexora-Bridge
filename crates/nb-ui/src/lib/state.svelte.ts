@@ -1,28 +1,22 @@
 // What the window knows about the daemon, kept up to date by the subscription.
-import { connect, type ClipItem, type Daemon, type Layout, type Status } from "./ipc";
+import { connect, type Daemon, type Status } from "./ipc";
 
-/** The latency line keeps this much. */
+/** The heartbeat strip keeps this much. */
 export const RTT_WINDOW_MS = 60_000;
-/** The clipboard list keeps this many, as the daemon does. */
-const CLIP_KEEP = 20;
 
 export interface RttSample {
   t: number;
   us: number;
 }
 
-export type Link = "active" | "connected" | "reconnecting" | "down" | "unpaired";
-
 class Live {
   daemon: Daemon | null = $state(null);
   up = $state(false);
   status: Status | null = $state(null);
   rtt: RttSample[] = $state([]);
-  layout: Layout | null = $state(null);
-  /** Copies that crossed, newest first; `null` while the daemon does not offer the list. */
-  clips: ClipItem[] | null = $state(null);
-  /** The cursor is kept on this computer (control.lock); the daemon does not report it. */
-  locked = $state(false);
+  /** Input events per second while a direction is active, for the particle speed. */
+  rate = $state(0);
+  private rateAt = 0;
 
   /** p50 / p99 of the window in µs, or null without samples. */
   get percentiles(): { p50: number; p99: number } | null {
@@ -32,7 +26,8 @@ class Live {
     return { p50: at(0.5), p99: at(0.99) };
   }
 
-  get link(): Link {
+  /** The state the Bridge view draws. */
+  get link(): "active" | "connected" | "reconnecting" | "down" | "unpaired" {
     const s = this.status;
     if (!this.up || !s) return "down";
     if (!s.peer) return "unpaired";
@@ -51,37 +46,6 @@ class Live {
     return null;
   }
 
-  /** Where the cursor is: on this computer or on the other one. */
-  get cursor(): "local" | "peer" {
-    return this.flow === "out" ? "peer" : "local";
-  }
-
-  get localName(): string {
-    return this.status?.device.os === "windows" ? "This PC" : "This Mac";
-  }
-
-  get peerName(): string {
-    return this.status?.peer?.name ?? "Other computer";
-  }
-
-  async refreshLayout() {
-    try {
-      this.layout = (await this.daemon?.call("layout.get")) ?? null;
-    } catch {
-      this.layout = null;
-    }
-  }
-
-  async refreshClips() {
-    try {
-      const c = await this.daemon!.call("clipboard.get");
-      this.clips = c.recent.slice(0, CLIP_KEEP);
-    } catch {
-      // An older daemon: the page says the list is not available.
-      this.clips = null;
-    }
-  }
-
   async start() {
     const daemon = await connect();
     this.daemon = daemon;
@@ -91,27 +55,24 @@ class Live {
       kept.push({ t: t_ms, us: rtt_us });
       this.rtt = kept;
     });
-    // The tray can lock too; the daemon does not report the lock, the backend does.
-    if ("__TAURI_INTERNALS__" in window) {
-      const { listen } = await import("@tauri-apps/api/event");
-      await listen<boolean>("tray://lock", (e) => (this.locked = e.payload));
-    }
-    daemon.on("clipboard", (item) => {
-      this.clips = [item, ...(this.clips ?? [])].slice(0, CLIP_KEEP);
+    daemon.on("activity", ({ events_per_s }) => {
+      this.rate = events_per_s;
+      this.rateAt = performance.now();
     });
+    // Without activity pushes the particles slow down to their idle drift.
+    setInterval(() => {
+      if (performance.now() - this.rateAt > 2500) this.rate = 0;
+    }, 1000);
     daemon.onConnection(async (up) => {
+      this.up = up;
       if (up) {
         try {
-          // Up only once the first status is in, so that nothing flashes "down" meanwhile.
           this.status = await daemon.call("status.get");
-          await Promise.all([this.refreshLayout(), this.refreshClips()]);
-          this.up = true;
           await daemon.call("status.subscribe");
         } catch {
           this.up = false;
         }
       } else {
-        this.up = false;
         this.rtt = [];
       }
     });

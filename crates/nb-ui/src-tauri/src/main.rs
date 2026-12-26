@@ -7,17 +7,18 @@
 
 mod ipc;
 mod system;
-mod tray;
 
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use ipc::Ipc;
-use tray::Shown;
+
+const TRAY: &str = "main";
 
 #[tauri::command]
 async fn ipc_call(ipc: State<'_, Arc<Ipc>>, method: String, params: Value) -> Result<Value, Value> {
@@ -32,13 +33,12 @@ fn ipc_connected(ipc: State<'_, Arc<Ipc>>) -> bool {
     ipc.connected()
 }
 
-/// The window tells the tray what it knows: link, peer name, where the cursor is, the lock,
-/// the clipboard and the round trip (src/lib/system.ts `TrayState`).
+/// The window tells the tray what the link looks like: active, connected, reconnecting,
+/// down or unpaired.
 #[tauri::command]
-fn tray_state(app: AppHandle, shown: State<'_, Shown>, state: Value) {
-    *shown.0.lock().unwrap() = state.clone();
-    if let Some(tray) = app.tray_by_id(tray::ID) {
-        let _ = tray::show(&app, &tray, &state);
+fn tray_state(app: AppHandle, link: String) {
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        set_tray(&tray, &link);
     }
 }
 
@@ -61,11 +61,64 @@ fn reveal(path: String) -> Result<(), String> {
     system::reveal(&path).map_err(|e| e.to_string())
 }
 
+fn tray_icon(link: &str) -> Image<'static> {
+    let state = match link {
+        "active" | "connected" | "reconnecting" => link,
+        _ => "down",
+    };
+    macro_rules! icons {
+        ($os:literal) => {
+            match state {
+                "active" => {
+                    include_bytes!(concat!("../icons/tray/tray-", $os, "-active.png")).as_slice()
+                }
+                "connected" => {
+                    include_bytes!(concat!("../icons/tray/tray-", $os, "-connected.png")).as_slice()
+                }
+                "reconnecting" => {
+                    include_bytes!(concat!("../icons/tray/tray-", $os, "-reconnecting.png"))
+                        .as_slice()
+                }
+                _ => include_bytes!(concat!("../icons/tray/tray-", $os, "-down.png")).as_slice(),
+            }
+        };
+    }
+    let bytes = if cfg!(target_os = "macos") {
+        icons!("mac")
+    } else {
+        icons!("win")
+    };
+    Image::from_bytes(bytes).expect("tray icons are PNG files")
+}
+
+fn tooltip(link: &str) -> &'static str {
+    match link {
+        "active" => "Nexora Bridge: in use",
+        "connected" => "Nexora Bridge: connected",
+        "reconnecting" => "Nexora Bridge: finding the other computer",
+        "unpaired" => "Nexora Bridge: not paired",
+        _ => "Nexora Bridge: not connected",
+    }
+}
+
+fn set_tray(tray: &TrayIcon, link: &str) {
+    // A template image on macOS, which the menu bar draws in its own colour.
+    let _ = tray.set_icon_templated(Some(tray_icon(link)));
+    let _ = tray.set_tooltip(Some(tooltip(link)));
+}
+
+fn show(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 fn main() {
     let ipc = Ipc::new();
     tauri::Builder::default()
         .manage(ipc.clone())
-        .manage(Shown::default())
         .invoke_handler(tauri::generate_handler![
             ipc_call,
             ipc_connected,
@@ -75,29 +128,27 @@ fn main() {
             reveal
         ])
         .setup(move |app| {
-            // Until the window reports, the menu only opens the window or quits.
             let open = MenuItem::with_id(app, "open", "Open Nexora Bridge", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
-            let tray = TrayIconBuilder::with_id(tray::ID)
-                .icon_templated(tray::icon("down"))
-                .tooltip("Nexora Bridge")
+            let tray = TrayIconBuilder::with_id(TRAY)
+                .icon_templated(tray_icon("down"))
+                .tooltip(tooltip("down"))
                 .menu(&menu)
-                // macOS: a click opens the menu. Windows: a left click opens the window,
-                // a right click the menu.
                 .show_menu_on_left_click(cfg!(target_os = "macos"))
-                .on_menu_event(tray::on_menu)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => show(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
                 .on_tray_icon_event(|tray, event| {
-                    if cfg!(target_os = "macos") {
-                        return;
-                    }
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
                     {
-                        tray::open_window(tray.app_handle());
+                        show(tray.app_handle());
                     }
                 })
                 .build(app)?;
@@ -112,7 +163,7 @@ fn main() {
                 move |up| {
                     let _ = handle.emit("ipc://connection", up);
                     if !up {
-                        let _ = tray::show(&handle, &tray, &json!({"link": "down"}));
+                        set_tray(&tray, "down");
                     }
                 },
             );

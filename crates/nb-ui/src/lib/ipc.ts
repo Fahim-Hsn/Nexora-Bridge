@@ -67,27 +67,12 @@ export interface Config {
 export interface IpcErrorObject {
   code: number;
   message: string;
-}
-
-/** One copy that crossed, never its content (docs/IPC.md `clipboard`). */
-export interface ClipItem {
-  dir: "sent" | "received";
-  kind: "text" | "image";
-  bytes: number;
-  t_ms: number;
-}
-
-/** The other side of a pairing; name and OS only when mDNS saw that device. */
-export interface PairingPeer {
-  id: string;
-  name: string | null;
-  os: Os | null;
-  addrs: string[];
+  data?: { field?: string };
 }
 
 export type PairingEvent =
-  | { stage: "code"; code: string; peer: PairingPeer; expires_ms: number }
-  | { stage: "done"; peer: PairingPeer; restart_needed: boolean }
+  | { stage: "code"; code: string; peer: Device; expires_ms: number }
+  | { stage: "done"; peer: Device }
   | { stage: "failed"; error: IpcErrorObject };
 
 export type DiagCheck =
@@ -115,7 +100,6 @@ export interface Notifications {
   activity: { dir: "outgoing" | "incoming"; events_per_s: number };
   pairing: PairingEvent;
   diag: DiagEvent;
-  clipboard: ClipItem;
 }
 
 /** Calls and their results, by method name. */
@@ -128,7 +112,7 @@ export interface Calls {
   "peers.pair": [{ addr: string } | { id: string }, { started: boolean }];
   "peers.confirm": [{ accept: boolean }, { ok: boolean }];
   "peers.cancel": [undefined, { ok: boolean }];
-  "peers.remove": [{ id: string }, { removed: boolean; restart_needed: boolean }];
+  "peers.remove": [{ id: string }, { removed: boolean }];
   "layout.get": [undefined, Layout];
   "layout.set": [{ peer_side: "left" | "right" }, { ok: boolean; restart_needed: boolean }];
   "config.get": [undefined, Config];
@@ -137,8 +121,6 @@ export interface Calls {
   "diag.export": [{ path: string }, { file: string }];
   "control.switch": [{ to: "peer" | "local" }, { ok: boolean }];
   "control.lock": [{ locked: boolean }, { ok: boolean }];
-  "clipboard.get": [undefined, { enabled: boolean; limit_mb: number; recent: ClipItem[] }];
-  "clipboard.set": [{ enabled: boolean }, { ok: boolean }];
 }
 
 export class IpcError extends Error {
