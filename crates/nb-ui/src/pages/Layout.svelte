@@ -112,7 +112,7 @@
         <rect class={["tile", { empty: !layout.peer.length }]} x={geo.peerX} y={geo.cy - geo.ph / 2} width={geo.pw} height={geo.ph} rx="5" />
         <rect x={geo.peerX + 4} y={geo.cy - geo.ph / 2 + 4} width={geo.pw - 8} height={geo.ph - 8} rx="2.5" class="glass" />
         <text x={geo.peerX + geo.pw / 2} y={geo.cy - 4} class="t-name">{peerName}</text>
-        <text x={geo.peerX + geo.pw / 2} y={geo.cy + 12} class="t-res">{layout.peer[0] ? res(layout.peer[0], geo.pw) : "not seen yet"}</text>
+        <text x={geo.peerX + geo.pw / 2} y={geo.cy + 12} class="t-res">{layout.peer[0] ? res(layout.peer[0], geo.pw) : "size not shared"}</text>
       </g>
     </svg>
 
