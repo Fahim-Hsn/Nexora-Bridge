@@ -62,6 +62,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     /// `side` is where the controlling machine is. `held` is shared so that a panic hook can
     /// release the buttons too.
     pub fn new(injector: I, screens: S, held: Held, side: Side, remap: Remap) -> Self {
+        let link: Arc<Link> = Arc::default();
         Self {
             injector,
             screens,
@@ -71,9 +72,9 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             control: None,
             push: 0,
             strays: Some(0),
-            link: Arc::default(),
+            link: link.clone(),
             last_heard: None,
-            session: Session::new("incoming", Instant::now()),
+            session: Session::new("incoming", Instant::now()).shown_in(link.incoming.clone()),
             inject_failed: false,
             screens_checked: None,
             no_screen: false,

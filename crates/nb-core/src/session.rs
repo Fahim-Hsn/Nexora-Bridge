@@ -7,7 +7,10 @@
 //! starts as `Paired`.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::status::Direction;
 
 /// After this long without the peer, `Reconnecting` becomes `Paired`. Dialing goes on.
 pub const GIVE_UP: Duration = Duration::from_secs(60);
@@ -29,6 +32,8 @@ pub struct Session {
     name: &'static str,
     state: State,
     since: Instant,
+    /// Where the UI reads the state, see [`crate::status`].
+    shown: Option<Arc<Direction>>,
 }
 
 impl Session {
@@ -37,7 +42,15 @@ impl Session {
             name,
             state: State::Paired,
             since: now,
+            shown: None,
         }
+    }
+
+    /// Keep `direction` up to date from now on.
+    pub fn shown_in(mut self, direction: Arc<Direction>) -> Self {
+        direction.set_state(self.state, self.since);
+        self.shown = Some(direction);
+        self
     }
 
     pub fn state(&self) -> State {
@@ -94,6 +107,9 @@ impl Session {
         );
         self.state = to;
         self.since = now;
+        if let Some(shown) = &self.shown {
+            shown.set_state(to, now);
+        }
     }
 }
 

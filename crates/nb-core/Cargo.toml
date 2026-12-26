@@ -18,12 +18,16 @@ crossbeam-channel.workspace = true
 ctrlc.workspace = true
 serde = { workspace = true, features = ["std"] }
 toml.workspace = true
+interprocess.workspace = true
+serde_json.workspace = true
 nb-protocol.workspace = true
 nb-platform.workspace = true
 nb-net.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 nb-platform-win = { path = "../nb-platform-win" }
+# interprocess takes the pipe's security descriptor as a wide string.
+widestring = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nb-platform-mac = { path = "../nb-platform-mac" }

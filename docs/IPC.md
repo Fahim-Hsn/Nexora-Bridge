@@ -11,7 +11,7 @@ The UI (`nb-ui`) and the daemon (`nexora-bridge-daemon`) are separate processes.
 | Windows | named pipe `\\.\pipe\nexora-bridge` |
 | macOS | Unix socket `~/Library/Application Support/NexoraBridge/nb.sock` |
 
-- Only the user who runs the daemon can connect: the pipe gets a security descriptor for the current user, and the socket file has mode `0600`.
+- Only the user who runs the daemon can connect: the pipe gets a security descriptor that gives access to its owner (the user who started the daemon) and SYSTEM only, and the socket file lives in the user's own `Application Support` folder, which other users cannot enter.
 - Framing: one JSON object per line, UTF-8, ending in `\n`. No line is longer than 1 MiB. A longer line or one that is not JSON closes the connection.
 - Messages follow JSON-RPC 2.0: a request has `jsonrpc`, `id`, `method` and optionally `params`; the answer has the same `id` and either `result` or `error`. Notifications from the daemon have `method` and `params` and no `id`.
 - Several UIs may be connected at once; each gets its own notifications.

@@ -41,6 +41,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 mdns-sd = { version = "0.23", default-features = false }
 bytes = "1"
+# The UI talks to the daemon over a named pipe or a Unix socket; one API for both.
+interprocess = { version = "2", default-features = false }
+# IPC messages are JSON-RPC, see docs/IPC.md.
+serde_json = "1"
 ring = "0.17"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
 

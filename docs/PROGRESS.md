@@ -53,7 +53,7 @@ Current branch: feat/v0.6-ui
 
 ## v0.6 tasks
 - [x] [any] IPC contract — `docs/IPC.md`: JSON-RPC 2.0, one object per line, named pipe / Unix socket, methods and notifications with exact shapes
-- [ ] [any] IPC server in nb-core (`interprocess`, own thread), test client in `nb-core/tests/ipc.rs`; `status.*`, `peers.list`, `layout.get`, `config.get` first
+- [x] [any] IPC server in nb-core (`interprocess`, own thread), test client in `nb-core/tests/ipc.rs`; `status.*`, `peers.list`, `layout.get`, `config.get` first — `nb-core/src/ipc.rs`, `status.rs`: the sessions publish their state and round trip with atomic stores, the IPC threads only read; the pipe is owner-only (SDDL); a second daemon cannot take the endpoint; the other methods answer `unsupported` (8) for now. Tested on Windows over the real pipe (5 of 5 runs), not yet on macOS
 - [ ] [any] Daemon side of the UI: peer side from `layout.toml` instead of the fixed `PEER_SIDE`; pairing inside the running daemon (`peers.pair`/`confirm`); `config.set`; `control.switch`/`lock`; `diag.run`/`export`; an `idle` mode that serves IPC before pairing
 - [ ] [any] `crates/nb-ui`: Tauri v2 + Svelte following AGENT_PLAN §2b, tokens first in `src/theme.ts`; pages Bridge, Devices, Layout, Keys, Diagnostics, About; tray with status; fonts bundled; dev-mode fake IPC server
 - [ ] [win] Image clipboard: DIB ↔ PNG, and PNG in the shared clipboard sync
