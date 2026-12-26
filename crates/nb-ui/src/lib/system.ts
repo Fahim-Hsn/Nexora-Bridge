@@ -23,9 +23,26 @@ export async function reveal(path: string): Promise<void> {
   await invoke("reveal", { path });
 }
 
-/** The tray glyph follows the link: active, connected, reconnecting, down or unpaired. */
-export async function trayState(link: string): Promise<void> {
+/** What the tray shows and offers; the backend builds its menu from this. */
+export interface TrayState {
+  link: string;
+  peer: string | null;
+  cursor: "local" | "peer";
+  locked: boolean;
+  clipboard: boolean;
+  rtt_ms: number | null;
+}
+
+let lastTray = "";
+
+/** The tray follows the link: glyph, tooltip and menu. Sent only when something changed. */
+export async function trayState(state: TrayState): Promise<void> {
   if (!inTauri()) return;
+  // The latency to a tenth of a millisecond would rebuild the menu twice a second.
+  const rounded = { ...state, rtt_ms: state.rtt_ms == null ? null : Math.round(state.rtt_ms) };
+  const key = JSON.stringify(rounded);
+  if (key === lastTray) return;
+  lastTray = key;
   const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("tray_state", { link });
+  await invoke("tray_state", { state: rounded });
 }

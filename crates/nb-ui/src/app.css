@@ -1,4 +1,7 @@
-/* Base styles. Every value comes from the tokens in theme.ts. */
+/* Base styles. Every value comes from the tokens in theme.ts.
+ *
+ * The look is a quiet instrument: rows divided by hairlines instead of cards, sentence-case
+ * labels, flat buttons, and the accent only on what is live. */
 *,
 *::before,
 *::after {
@@ -29,25 +32,72 @@ h2,
 h3 {
   font-family: var(--f-heading);
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+
+p {
   margin: 0;
 }
 
 .mono {
   font-family: var(--f-mono);
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
 }
 
 .num {
   font-variant-numeric: tabular-nums;
 }
 
-.label {
-  font-size: var(--s-caption);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
+.muted {
+  color: var(--c-text-muted);
+}
+
+.faint {
   color: var(--c-text-faint);
+}
+
+/* A label names what follows it; it is not shouting. */
+.label {
+  font-size: var(--s-small);
+  color: var(--c-text-faint);
+}
+
+/* A section of the page: a small heading, then rows. */
+.section {
+  padding: var(--sp-4) var(--sp-5) 0;
+}
+
+.section > h3 {
+  font-size: var(--s-small);
   font-weight: 500;
+  color: var(--c-text-faint);
+  letter-spacing: 0;
+  padding-bottom: var(--sp-2);
+}
+
+.rows {
+  border-top: 1px solid var(--c-hairline);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: 40px;
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid var(--c-hairline);
+}
+
+.row > .grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.row .end {
+  margin-left: auto;
+  text-align: right;
 }
 
 button {
@@ -66,11 +116,11 @@ button {
 }
 
 .btn {
-  height: 32px;
-  padding: 0 var(--sp-4);
+  height: 30px;
+  padding: 0 var(--sp-3);
   border-radius: var(--r-small);
   border: 1px solid var(--c-hairline);
-  background: var(--c-surface);
+  background: transparent;
   font-weight: 500;
   transition:
     border-color var(--m-fast) var(--m-ease),
@@ -78,28 +128,47 @@ button {
 }
 
 .btn:hover {
-  border-color: var(--c-text-faint);
+  background: var(--c-surface-raised);
 }
 
 .btn.primary {
-  background: var(--c-accent);
-  border-color: var(--c-accent);
-  color: var(--c-on-accent);
+  background: var(--c-text);
+  border-color: var(--c-text);
+  color: var(--c-bg);
 }
 
 .btn.primary:hover {
-  filter: brightness(1.06);
+  opacity: 0.88;
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  opacity: 0.4;
   cursor: default;
 }
 
-.card {
-  background: var(--c-surface);
-  border: 1px solid var(--c-hairline);
-  border-radius: var(--r-medium);
+/* A text button: a word that acts. */
+.link {
+  color: var(--c-accent);
+  font-weight: 500;
+}
+
+.link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.link:disabled {
+  color: var(--c-text-faint);
+  text-decoration: none;
+  cursor: default;
+}
+
+.error {
+  color: var(--c-error);
+}
+
+.warn {
+  color: var(--c-warning);
 }
 
 input[type="text"],
@@ -107,7 +176,7 @@ input[type="number"],
 select {
   font: inherit;
   color: var(--c-text);
-  background: var(--c-bg);
+  background: var(--c-surface);
   border: 1px solid var(--c-hairline);
   border-radius: var(--r-small);
   height: 30px;
@@ -117,7 +186,56 @@ select {
 
 input:focus,
 select:focus {
-  border-color: var(--c-accent);
+  border-color: var(--c-text-faint);
+}
+
+/* A switch: <label class="switch"><input type="checkbox" /><span></span> text</label> */
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  cursor: pointer;
+}
+
+.switch input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.switch > span:first-of-type {
+  width: 26px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--c-idle);
+  position: relative;
+  flex: none;
+  transition: background var(--m-fast) var(--m-ease);
+}
+
+.switch > span:first-of-type::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--c-bg);
+  transition: transform var(--m-fast) var(--m-ease);
+}
+
+.switch input:checked + span {
+  background: var(--c-accent);
+}
+
+.switch input:checked + span::after {
+  transform: translateX(10px);
+}
+
+.switch input:focus-visible + span {
+  outline: 1.5px solid var(--c-accent);
+  outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {

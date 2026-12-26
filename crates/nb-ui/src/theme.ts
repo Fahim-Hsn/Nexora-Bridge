@@ -23,42 +23,45 @@ export interface Palette {
   idle: string;
 }
 
+// Warm graphite and paper instead of blue-black and neon: the accent is a muted teal that
+// marks only what is live (the screen with the cursor, the edge it crosses). See DECISIONS
+// 2026-12-26 for the departure from AGENT_PLAN §2b.
 export const palettes: Record<ThemeName, Palette> = {
   dark: {
-    bg: "#0B0F14",
-    surface: "#111821",
-    surfaceRaised: "#16202B",
-    hairline: "#1E2A36",
-    text: "#E6EDF3",
-    textMuted: "#8FA1B3",
-    textFaint: "#5B6B7B",
-    accent: "#2DE2C4",
-    accentSoft: "rgba(45, 226, 196, 0.12)",
-    onAccent: "#05201B",
-    warning: "#FFB547",
-    error: "#FF5D73",
-    idle: "#3A4A5A",
+    bg: "#151514",
+    surface: "#1C1C1A",
+    surfaceRaised: "#252523",
+    hairline: "#2E2E2B",
+    text: "#ECEBE6",
+    textMuted: "#A6A59E",
+    textFaint: "#73726B",
+    accent: "#5BC2AE",
+    accentSoft: "rgba(91, 194, 174, 0.14)",
+    onAccent: "#0E2621",
+    warning: "#E0A04A",
+    error: "#E5687A",
+    idle: "#4A4A46",
   },
   light: {
-    bg: "#F4F7FA",
+    bg: "#F6F5F1",
     surface: "#FFFFFF",
-    surfaceRaised: "#EEF2F6",
-    hairline: "#D9E1E8",
-    text: "#0B0F14",
-    textMuted: "#4A5A6A",
-    textFaint: "#8494A4",
-    // The same teal, darkened so that it keeps contrast on white.
-    accent: "#0FA58C",
-    accentSoft: "rgba(15, 165, 140, 0.10)",
+    surfaceRaised: "#EDECE7",
+    hairline: "#E0DED7",
+    text: "#1B1B19",
+    textMuted: "#5D5C56",
+    textFaint: "#8F8D85",
+    accent: "#1E8C79",
+    accentSoft: "rgba(30, 140, 121, 0.10)",
     onAccent: "#FFFFFF",
-    warning: "#C77A00",
-    error: "#D93A52",
-    idle: "#B4C0CC",
+    warning: "#A86A10",
+    error: "#C2414F",
+    idle: "#C9C7BF",
   },
 };
 
+/** One family for words, a mono for numbers and codes; Hind Siliguri for Bangla. */
 export const fonts = {
-  heading: '"Space Grotesk", "Hind Siliguri", system-ui, sans-serif',
+  heading: '"Inter", "Hind Siliguri", system-ui, sans-serif',
   body: '"Inter", "Hind Siliguri", system-ui, sans-serif',
   mono: '"JetBrains Mono", ui-monospace, monospace',
 };
@@ -70,13 +73,13 @@ export const size = {
   body: 13,
   title: 15,
   heading: 20,
-  display: 34,
+  display: 26,
 };
 
 /** Spacing steps in px. */
 export const space = [0, 4, 8, 12, 16, 20, 24, 32, 40];
 
-export const radius = { small: 6, medium: 10, large: 14 };
+export const radius = { small: 4, medium: 6, large: 8 };
 
 /** Motion: 150–250 ms, ease-out, never springy. */
 export const motion = {
