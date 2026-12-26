@@ -131,7 +131,10 @@ export function fakeTransport(): Transport {
     }),
     "peers.pair": () => {
       pairing = { code: "749894", peer: PC };
-      setTimeout(() => push("pairing", { stage: "code", code: "749894", peer: PC, expires_ms: 120_000 }), 900);
+      setTimeout(
+        () => push("pairing", { stage: "code", code: "749894", peer: { ...PC, addrs: ["192.168.0.100"] }, expires_ms: 120_000 }),
+        900,
+      );
       return { started: true };
     },
     "peers.confirm": ({ accept }: { accept: boolean }) => {
@@ -140,7 +143,7 @@ export function fakeTransport(): Transport {
       setTimeout(() => {
         if (accept && p) {
           paired = [{ ...p.peer, addr: "192.168.0.100", found: true }];
-          push("pairing", { stage: "done", peer: p.peer });
+          push("pairing", { stage: "done", peer: { ...p.peer, addrs: ["192.168.0.100"] }, restart_needed: false });
           push("status", status());
         } else {
           push("pairing", { stage: "failed", error: { code: 5, message: "refused" } });
@@ -156,7 +159,7 @@ export function fakeTransport(): Transport {
       const before = paired.length;
       paired = paired.filter((p) => p.id !== id);
       push("status", status());
-      return { removed: paired.length < before };
+      return { removed: paired.length < before, restart_needed: true };
     },
     "layout.get": layout,
     "layout.set": ({ peer_side }: { peer_side: "left" | "right" }) => {

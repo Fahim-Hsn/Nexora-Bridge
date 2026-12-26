@@ -70,9 +70,17 @@ export interface IpcErrorObject {
   data?: { field?: string };
 }
 
+/** The other side of a pairing; name and OS only when mDNS saw that device (docs/IPC.md). */
+export interface PairingPeer {
+  id: string;
+  name: string | null;
+  os: Os | null;
+  addrs: string[];
+}
+
 export type PairingEvent =
-  | { stage: "code"; code: string; peer: Device; expires_ms: number }
-  | { stage: "done"; peer: Device }
+  | { stage: "code"; code: string; peer: PairingPeer; expires_ms: number }
+  | { stage: "done"; peer: PairingPeer; restart_needed: boolean }
   | { stage: "failed"; error: IpcErrorObject };
 
 export type DiagCheck =
@@ -112,7 +120,7 @@ export interface Calls {
   "peers.pair": [{ addr: string } | { id: string }, { started: boolean }];
   "peers.confirm": [{ accept: boolean }, { ok: boolean }];
   "peers.cancel": [undefined, { ok: boolean }];
-  "peers.remove": [{ id: string }, { removed: boolean }];
+  "peers.remove": [{ id: string }, { removed: boolean; restart_needed: boolean }];
   "layout.get": [undefined, Layout];
   "layout.set": [{ peer_side: "left" | "right" }, { ok: boolean; restart_needed: boolean }];
   "config.get": [undefined, Config];
