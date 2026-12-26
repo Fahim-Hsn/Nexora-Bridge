@@ -9,6 +9,7 @@ mod injector;
 mod keyboard;
 mod lock;
 mod power;
+mod processes;
 mod screens;
 mod scroll;
 mod secrets;
@@ -17,6 +18,7 @@ pub use capture::MacCapture;
 pub use clipboard::MacClipboard;
 pub use injector::MacInjector;
 pub use power::MacPowerWatch;
+pub use processes::process_names;
 pub use screens::MacScreens;
 pub use secrets::MacSecretStore;
 
