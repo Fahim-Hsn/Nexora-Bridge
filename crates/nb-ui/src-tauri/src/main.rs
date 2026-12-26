@@ -159,6 +159,8 @@ fn main() {
     }
     let ipc = Ipc::new();
     tauri::Builder::default()
+        // Has to be the first plugin. The second one ends at once.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .manage(ipc.clone())
         .invoke_handler(tauri::generate_handler![
             ipc_call,
