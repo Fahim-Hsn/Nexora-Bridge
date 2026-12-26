@@ -15,7 +15,7 @@ const MAX_PIXELS: usize = 1 << 28;
 /// `None` for a bitmap that is broken or in a format we do not read.
 pub(crate) fn to_png(dib: &[u8]) -> Option<Vec<u8>> {
     let (width, height, rgba) = decode(dib)?;
-    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, width, height);
     encoder.set_depth(png::BitDepth::Eight);
@@ -23,7 +23,9 @@ pub(crate) fn to_png(dib: &[u8]) -> Option<Vec<u8>> {
     if opaque {
         encoder.set_color(png::ColorType::Rgb);
         let rgb: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         encoder.write_header().ok()?.write_image_data(&rgb).ok()?;
@@ -137,8 +139,11 @@ fn decode(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     // A 32-bit BI_RGB bitmap often leaves the fourth byte at 0: that is opaque, not invisible.
-    if masks.is_none() && bytes == 4 && rgba.chunks_exact(4).all(|p| p[3] == 0) {
-        rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+    if masks.is_none() && bytes == 4 && rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        rgba.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|p| p[3] = 255);
     }
     Some((w as u32, h as u32, rgba))
 }
@@ -222,7 +227,9 @@ mod tests {
     #[test]
     fn the_usual_bitmaps_are_read() {
         let opaque: Vec<u8> = RGBA
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect();
         assert_eq!(decode(&bitmap(24, BI_RGB, 40, false)).unwrap().2, opaque);
