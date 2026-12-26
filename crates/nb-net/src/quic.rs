@@ -1007,22 +1007,27 @@ mod tests {
 
     #[test]
     fn clipboard_texts_cross_in_both_directions_up_to_the_limit() {
-        use crate::ClipEvent::{Started, Text};
+        use crate::Clip::{Png, Text};
+        use crate::ClipEvent::{Received, Started};
         let (mut tx, mut rx) = pair();
         let (a, b) = (tx.clipboard().unwrap(), rx.clipboard().unwrap());
         let large = "আ".repeat(1_000_000); // 3 MB, more than the flow control window
         a.accept(large.len());
         b.accept(large.len());
         // A content that is too large is refused, and the next one still arrives.
-        assert!(a.send(format!("{large}x")));
-        assert!(a.send(large.clone()));
-        assert!(b.send("back\n".into()));
+        assert!(a.send(Text(format!("{large}x"))));
+        assert!(a.send(Text(large.clone())));
+        assert!(b.send(Text("back\n".into())));
+        let png = b"\x89PNG\r\n\x1a\nimage".to_vec();
+        assert!(b.send(Png(png.clone())));
         let get = |link: &ClipLink| link.events.recv_timeout(WAIT).unwrap();
         assert_eq!(get(&b), Started);
         assert_eq!(get(&b), Started);
-        assert!(get(&b) == Text(large));
+        assert!(get(&b) == Received(Text(large)));
         assert_eq!(get(&a), Started);
-        assert_eq!(get(&a), Text("back\n".into()));
+        assert_eq!(get(&a), Received(Text("back\n".into())));
+        assert_eq!(get(&a), Started);
+        assert_eq!(get(&a), Received(Png(png)));
         // Input still works afterwards.
         tx.send(&Msg::ReleaseAll).unwrap();
         assert!(matches!(next(&mut rx), Incoming::Msg { .. }));
@@ -1032,7 +1037,7 @@ mod tests {
     fn a_clipboard_that_nobody_accepts_is_no_failure_and_a_lost_one_is() {
         let (mut tx, mut rx) = pair();
         let a = tx.clipboard().unwrap();
-        assert!(a.send("ignored".into()));
+        assert!(a.send(crate::Clip::Text("ignored".into())));
         tx.send(&Msg::ReleaseAll).unwrap();
         next(&mut rx);
         assert!(a.events.recv_timeout(Duration::from_millis(200)).is_err());
@@ -1041,7 +1046,7 @@ mod tests {
         while tx.is_connected() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!a.send("nobody there".into()));
+        assert!(!a.send(crate::Clip::Text("nobody there".into())));
     }
 
     #[test]

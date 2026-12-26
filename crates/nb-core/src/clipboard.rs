@@ -1,6 +1,6 @@
 //! Clipboard sync. The clipboard follows control: when control moves to the other computer,
 //! the one it leaves sends its clipboard, if that has changed since the last time. Until then
-//! copying costs nothing.
+//! copying costs nothing. Text goes first; an image is sent only when there is no text.
 //!
 //! All of it runs on one thread, because the clipboard can be slow: another program may have
 //! it open. Contents are never logged, only their size.
@@ -8,7 +8,7 @@
 use std::io;
 
 use crossbeam_channel::{bounded, never, select, Receiver};
-use nb_net::{ClipEvent, ClipLink};
+use nb_net::{Clip, ClipEvent, ClipLink};
 use nb_platform::{Clipboard, Result};
 
 use crate::Link;
@@ -80,7 +80,7 @@ impl Sync {
                             Leaving::ToPeer => outgoing,
                             Leaving::BackToPeer => incoming,
                         };
-                        self.send(|text| net.is_some_and(|net| net.send(text)))
+                        self.send(|clip| net.is_some_and(|net| net.send(clip)))
                     }
                     Err(_) => return,
                 },
@@ -99,26 +99,33 @@ impl Sync {
         }
     }
 
-    fn send(&mut self, send: impl FnOnce(String) -> bool) -> Result<()> {
+    fn send(&mut self, send: impl FnOnce(Clip) -> bool) -> Result<()> {
         let count = self.clipboard.change_count();
         if count == self.synced {
             return Ok(());
         }
-        let Some(text) = self.clipboard.read_text()? else {
-            // Not text, or secret. Looking again would give the same answer.
-            self.synced = count;
-            return Ok(());
+        let clip = match self.clipboard.read_text()? {
+            Some(text) => Clip::Text(text),
+            None => match self.clipboard.read_png()? {
+                Some(png) => Clip::Png(png),
+                None => {
+                    // Nothing we sync, or secret. Looking again would give the same answer.
+                    self.synced = count;
+                    return Ok(());
+                }
+            },
         };
-        let bytes = text.len();
+        let (bytes, kind) = (clip.len(), kind(&clip));
         if bytes > self.limit {
             tracing::warn!(
                 bytes,
+                kind,
                 limit = self.limit,
                 "the clipboard is too large to sync"
             );
             self.synced = count;
-        } else if send(text) {
-            tracing::info!(bytes, "clipboard sent");
+        } else if send(clip) {
+            tracing::info!(bytes, kind, "clipboard sent");
             self.synced = count;
         }
         Ok(())
@@ -127,21 +134,32 @@ impl Sync {
     fn event(&mut self, event: ClipEvent) -> Result<()> {
         match event {
             ClipEvent::Started => self.started = self.clipboard.change_count(),
-            ClipEvent::Text(text) => {
-                // A large text takes a while. What the user copied meanwhile is newer.
+            ClipEvent::Received(clip) => {
+                // A large content takes a while. What the user copied meanwhile is newer.
                 if self.clipboard.change_count() != self.started {
                     tracing::info!("the peer's clipboard came too late; kept this one");
                     return Ok(());
                 }
-                self.clipboard.write_text(&text)?;
+                match &clip {
+                    Clip::Text(text) => self.clipboard.write_text(text)?,
+                    Clip::Png(png) => self.clipboard.write_png(png)?,
+                }
                 // Our own write must not go back to the peer.
                 self.synced = self.clipboard.change_count();
-                tracing::info!(bytes = text.len(), "clipboard received");
+                tracing::info!(bytes = clip.len(), kind = kind(&clip), "clipboard received");
             }
             // Send it again the next time.
             ClipEvent::Failed => self.synced = self.clipboard.change_count().wrapping_sub(1),
         }
         Ok(())
+    }
+}
+
+/// For the log: what kind of content, never what it says.
+fn kind(clip: &Clip) -> &'static str {
+    match clip {
+        Clip::Text(_) => "text",
+        Clip::Png(_) => "image",
     }
 }
 
@@ -151,16 +169,25 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]
-    struct Fake(Arc<Mutex<(u64, Option<String>)>>);
+    struct Fake(Arc<Mutex<(u64, Option<Clip>)>>);
 
     impl Fake {
-        fn copy(&self, text: Option<&str>) {
+        fn put(&self, clip: Option<Clip>) {
             let mut c = self.0.lock().unwrap();
             c.0 += 1;
-            c.1 = text.map(Into::into);
+            c.1 = clip;
+        }
+        fn copy(&self, text: Option<&str>) {
+            self.put(text.map(|t| Clip::Text(t.into())));
+        }
+        fn clip(&self) -> Option<Clip> {
+            self.0.lock().unwrap().1.clone()
         }
         fn text(&self) -> Option<String> {
-            self.0.lock().unwrap().1.clone()
+            match self.clip() {
+                Some(Clip::Text(text)) => Some(text),
+                _ => None,
+            }
         }
     }
 
@@ -173,6 +200,16 @@ mod tests {
         }
         fn write_text(&mut self, text: &str) -> Result<()> {
             self.copy(Some(text));
+            Ok(())
+        }
+        fn read_png(&mut self) -> Result<Option<Vec<u8>>> {
+            Ok(match self.clip() {
+                Some(Clip::Png(png)) => Some(png),
+                _ => None,
+            })
+        }
+        fn write_png(&mut self, png: &[u8]) -> Result<()> {
+            self.put(Some(Clip::Png(png.to_vec())));
             Ok(())
         }
     }
@@ -190,9 +227,16 @@ mod tests {
 
     /// What is sent when control leaves now.
     fn leave(sync: &mut Sync) -> Option<String> {
+        match leave_clip(sync) {
+            Some(Clip::Text(text)) => Some(text),
+            other => other.map(|clip| panic!("not text: {clip:?}")),
+        }
+    }
+
+    fn leave_clip(sync: &mut Sync) -> Option<Clip> {
         let mut sent = None;
-        sync.send(|text| {
-            sent = Some(text);
+        sync.send(|clip| {
+            sent = Some(clip);
             true
         })
         .unwrap();
@@ -234,7 +278,8 @@ mod tests {
     fn a_received_text_is_not_sent_back() {
         let (fake, mut sync) = sync();
         sync.event(ClipEvent::Started).unwrap();
-        sync.event(ClipEvent::Text("theirs".into())).unwrap();
+        sync.event(ClipEvent::Received(Clip::Text("theirs".into())))
+            .unwrap();
         assert_eq!(fake.text().as_deref(), Some("theirs"));
         assert_eq!(leave(&mut sync), None);
     }
@@ -244,8 +289,24 @@ mod tests {
         let (fake, mut sync) = sync();
         sync.event(ClipEvent::Started).unwrap();
         fake.copy(Some("mine"));
-        sync.event(ClipEvent::Text("theirs".into())).unwrap();
+        sync.event(ClipEvent::Received(Clip::Text("theirs".into())))
+            .unwrap();
         assert_eq!(fake.text().as_deref(), Some("mine"));
         assert_eq!(leave(&mut sync).as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn images_go_both_ways_within_the_limit() {
+        let (fake, mut sync) = sync();
+        fake.put(Some(Clip::Png(b"small".to_vec())));
+        assert_eq!(leave_clip(&mut sync), Some(Clip::Png(b"small".to_vec())));
+        fake.put(Some(Clip::Png(b"far too large".to_vec())));
+        assert_eq!(leave_clip(&mut sync), None);
+
+        sync.event(ClipEvent::Started).unwrap();
+        sync.event(ClipEvent::Received(Clip::Png(b"theirs".to_vec())))
+            .unwrap();
+        assert_eq!(fake.clip(), Some(Clip::Png(b"theirs".to_vec())));
+        assert_eq!(leave_clip(&mut sync), None, "not sent back");
     }
 }
