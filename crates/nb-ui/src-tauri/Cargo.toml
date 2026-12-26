@@ -1,0 +1,31 @@
+[package]
+name = "nb-ui"
+version = "0.6.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The Nexora Bridge window and tray icon"
+
+[[bin]]
+name = "nexora-bridge"
+path = "src/main.rs"
+
+# Kept out of the root workspace (see the root Cargo.toml): its own lockfile and target.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# The window and the tray icon; tray-icon for the status glyph, image-png to load it.
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# The IPC is JSON-RPC lines (docs/IPC.md).
+serde_json = "1"
+# The same local-socket crate the daemon serves with: Unix socket on macOS, named pipe on Windows.
+interprocess = { version = "2", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

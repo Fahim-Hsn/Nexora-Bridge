@@ -21,3 +21,36 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
+
+  # The Tauri UI is outside the cargo workspace (no WebView on the Linux runner).
+  ui:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: crates/nb-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/nb-ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/nb-ui/src-tauri
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+      - run: cargo fmt -- --check
+        working-directory: crates/nb-ui/src-tauri
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: crates/nb-ui/src-tauri
+      - run: cargo test
+        working-directory: crates/nb-ui/src-tauri
