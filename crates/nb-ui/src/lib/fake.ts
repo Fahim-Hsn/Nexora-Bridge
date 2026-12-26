@@ -2,12 +2,16 @@
 // part of the app build (see `connect` in ipc.ts).
 //
 // `?scene=` picks the state: active (default), connected, reconnecting, disconnected, idle.
-// `?kvm` pretends that Barrier is running.
+// `?kvm` pretends that Barrier is running, `?pc` that this computer is the PC.
 
 import type { Config, DiagCheck, Direction, Layout, Peer, Status, Transport } from "./ipc";
 
+const onPc = new URLSearchParams(location.search).has("pc");
 const MAC = { id: "b6aef90cc75c68ebe94bc25d326b7906", name: "Fahims-MacBook", os: "macos" as const };
 const PC = { id: "924859db558bf4c11d2d1b32e244dcd2", name: "FAHIM", os: "windows" as const };
+const ME = onPc ? PC : MAC;
+const OTHER = { ...(onPc ? MAC : PC), addr: onPc ? "192.168.0.8" : "192.168.0.100" };
+const OTHER_DEVICE = { id: OTHER.id, name: OTHER.name, os: OTHER.os, addrs: [OTHER.addr] };
 
 type Scene = "active" | "connected" | "reconnecting" | "disconnected" | "idle";
 
@@ -30,15 +34,15 @@ export function fakeTransport(): Transport {
   const notify: ((method: string, params: unknown) => void)[] = [];
   const push = (method: string, params: unknown) => notify.forEach((h) => h(method, params));
 
-  let paired: Peer[] = s === "idle" ? [] : [{ ...PC, addr: "192.168.0.100", found: s !== "disconnected" }];
-  let peerSide: "left" | "right" = "right";
+  let paired: Peer[] = s === "idle" ? [] : [{ ...OTHER, found: s !== "disconnected" }];
+  let peerSide: "left" | "right" = onPc ? "left" : "right";
   let config: Config = {
     port: 47200,
     return_hotkeys: ["Ctrl+Alt+Home", "Ctrl+Alt+Esc"],
     clipboard_mb: 50,
     remap: { LeftCtrl: "LeftCmd", LeftCmd: "LeftCtrl", RightCtrl: "RightCmd", RightCmd: "RightCtrl" },
   };
-  let pairing: { code: string; peer: typeof PC } | null = null;
+  let pairing: { code: string; peer: typeof OTHER_DEVICE } | null = null;
 
   const dir = (state: Direction["state"], rtt: boolean): Direction => ({
     state,
@@ -54,7 +58,7 @@ export function fakeTransport(): Transport {
     return {
       ipc_version: 1,
       version: "0.6.0",
-      device: MAC,
+      device: ME,
       mode: peer ? "link" : "idle",
       peer,
       other_kvm: params.has("kvm") ? ["Barrier"] : [],
@@ -84,7 +88,7 @@ export function fakeTransport(): Transport {
 
   const diag = async () => {
     const checks: [DiagCheck, string, "ok" | "warn" | "fail" | "skipped", string, string?][] = [
-      ["peer_found", "Looking for FAHIM", "ok", "FAHIM at 192.168.0.100"],
+      ["peer_found", `Looking for ${OTHER.name}`, "ok", `${OTHER.name} at ${OTHER.addr}`],
       ["connection", "Measuring", "ok", "p50 2.4 ms · p95 3.1 ms · p99 6.2 ms"],
       ["packet_loss", "Counting", "ok", "0 of 120 lost"],
       ["input_capture", "Waiting for input", "ok", "last event 12 ms ago"],
@@ -131,14 +135,14 @@ export function fakeTransport(): Transport {
     "peers.list": () => ({ peers: paired }),
     "peers.discover": () => ({
       devices: [
-        { ...PC, addrs: ["192.168.0.100"], paired: paired.length > 0 },
+        { ...OTHER_DEVICE, paired: paired.length > 0 },
         { id: "5f0c2a9e41d84b7f9a3e6c1d2b8f7e60", name: "STUDIO-PC", os: "windows", addrs: ["192.168.0.42"], paired: false },
       ],
     }),
     "peers.pair": () => {
-      pairing = { code: "749894", peer: PC };
+      pairing = { code: "749894", peer: OTHER_DEVICE };
       setTimeout(
-        () => push("pairing", { stage: "code", code: "749894", peer: { ...PC, addrs: ["192.168.0.100"] }, expires_ms: 120_000 }),
+        () => push("pairing", { stage: "code", code: "749894", peer: OTHER_DEVICE, expires_ms: 120_000 }),
         900,
       );
       return { started: true };
@@ -148,8 +152,8 @@ export function fakeTransport(): Transport {
       pairing = null;
       setTimeout(() => {
         if (accept && p) {
-          paired = [{ ...p.peer, addr: "192.168.0.100", found: true }];
-          push("pairing", { stage: "done", peer: { ...p.peer, addrs: ["192.168.0.100"] }, restart_needed: false });
+          paired = [{ ...OTHER, found: true }];
+          push("pairing", { stage: "done", peer: p.peer, restart_needed: false });
           push("status", status());
         } else {
           push("pairing", { stage: "failed", error: { code: 5, message: "refused" } });
