@@ -1,23 +1,27 @@
 <script lang="ts">
   // Paired computers, computers on the LAN, and the pairing flow with the 6-digit code.
   import { live } from "../lib/state.svelte";
-  import { describe, IpcError, type Device, type Discovered, type Peer } from "../lib/ipc";
+  import { describe, IpcError, type Discovered, type PairingPeer, type Peer } from "../lib/ipc";
   import PairingCode from "../components/PairingCode.svelte";
 
   let peers = $state<Peer[]>([]);
   let found = $state<Discovered[]>([]);
   let searching = $state(false);
   let error = $state("");
+  let notice = $state("");
   let manual = $state("");
 
   type Flow =
     | { step: "idle" }
     | { step: "waiting"; name: string }
-    | { step: "code"; code: string; peer: Device; until: number }
-    | { step: "answered"; code: string; peer: Device }
-    | { step: "done"; peer: Device }
+    | { step: "code"; code: string; name: string; until: number }
+    | { step: "answered"; code: string; name: string }
+    | { step: "done"; name: string; restart: boolean }
     | { step: "failed"; text: string };
   let flow = $state<Flow>({ step: "idle" });
+
+  /** The name mDNS gave, else the address, else something readable. */
+  const nameOf = (p: PairingPeer) => p.name ?? p.addrs[0] ?? "the other computer";
 
   async function refresh() {
     const d = live.daemon;
@@ -41,16 +45,16 @@
     // `?demo=code` starts a pairing at once, for screenshots against the fake daemon.
     if (new URLSearchParams(location.search).get("demo") === "code") pair({ id: "924859db558bf4c11d2d1b32e244dcd2" }, "FAHIM");
     return d.on("pairing", (e) => {
-      if (e.stage === "code") flow = { step: "code", code: e.code, peer: e.peer, until: Date.now() + e.expires_ms };
+      if (e.stage === "code") flow = { step: "code", code: e.code, name: nameOf(e.peer), until: Date.now() + e.expires_ms };
       else if (e.stage === "done") {
-        flow = { step: "done", peer: e.peer };
+        flow = { step: "done", name: nameOf(e.peer), restart: e.restart_needed };
         refresh();
       } else flow = { step: "failed", text: describe(new IpcError(e.error)) };
     });
   });
 
   async function pair(target: { addr: string } | { id: string }, name: string) {
-    error = "";
+    error = notice = "";
     flow = { step: "waiting", name };
     try {
       await live.daemon!.call("peers.pair", target);
@@ -61,8 +65,8 @@
 
   async function answer(accept: boolean) {
     if (flow.step !== "code") return;
-    const { code, peer } = flow;
-    flow = accept ? { step: "answered", code, peer } : { step: "idle" };
+    const { code, name } = flow;
+    flow = accept ? { step: "answered", code, name } : { step: "idle" };
     try {
       await live.daemon!.call("peers.confirm", { accept });
     } catch (e) {
@@ -76,141 +80,105 @@
   }
 
   async function remove(p: Peer) {
+    error = notice = "";
     try {
-      await live.daemon!.call("peers.remove", { id: p.id });
+      const r = await live.daemon!.call("peers.remove", { id: p.id });
+      if (r.restart_needed) notice = `${p.name} is forgotten. The link stays until the bridge restarts.`;
       await refresh();
     } catch (e) {
       error = describe(e);
     }
   }
 
-  const osName = (os: string) => (os === "macos" ? "Mac" : "Windows");
+  const osName = (os: string | null) => (os === "macos" ? "Mac" : os === "windows" ? "Windows" : "");
   const validIp = $derived(/^\d{1,3}(\.\d{1,3}){3}$/.test(manual.trim()));
 </script>
 
 {#if flow.step !== "idle"}
   <section class="pairing">
     {#if flow.step === "waiting"}
-      <p class="label">Pairing with {flow.name}</p>
+      <p class="faint">Pairing with {flow.name}</p>
       <h2>Start pairing on the other computer too</h2>
-      <p class="muted">Choose this computer there, or run <span class="mono">--pair</span>. The code appears on both screens.</p>
-      <div class="spinner" aria-label="Waiting"></div>
-      <button class="btn" onclick={cancel}>Cancel</button>
+      <p class="muted">Choose this computer there under Devices, or run <span class="mono">--pair</span>. The same code then appears on both screens.</p>
+      <p class="waiting faint"><span class="dot"></span> Waiting for the other computer</p>
+      <div class="buttons"><button class="btn" onclick={cancel}>Cancel</button></div>
     {:else if flow.step === "code" || flow.step === "answered"}
-      <p class="label">Pairing with {flow.peer.name}</p>
+      <p class="faint">Pairing with {flow.name}</p>
       <PairingCode code={flow.code} />
       {#if flow.step === "code"}
-        <h2>Is this the same code on {flow.peer.name}?</h2>
-        <p class="muted">Only say yes if both screens show exactly these six digits.</p>
-        <div class="row">
-          <button class="btn" onclick={() => answer(false)}>No, they differ</button>
+        <h2>Does {flow.name} show the same six digits?</h2>
+        <p class="muted">Compare them yourself. If they differ, someone else may be answering.</p>
+        <div class="buttons">
           <button class="btn primary" onclick={() => answer(true)}>Yes, the same</button>
+          <button class="btn" onclick={() => answer(false)}>No, they differ</button>
         </div>
       {:else}
-        <h2>Waiting for {flow.peer.name}…</h2>
+        <h2>Waiting for {flow.name}…</h2>
         <p class="muted">Answer there as well.</p>
       {/if}
     {:else if flow.step === "done"}
       <PairingCode code="" linked />
-      <h2>Paired with {flow.peer.name}</h2>
-      <p class="muted">From now on the two computers find each other by themselves.</p>
-      <button class="btn primary" onclick={() => (flow = { step: "idle" })}>Done</button>
+      <h2>Paired with {flow.name}</h2>
+      <p class="muted">
+        {flow.restart ? "Restart the bridge on both computers to link them." : "From now on the two computers find each other by themselves."}
+      </p>
+      <div class="buttons"><button class="btn primary" onclick={() => (flow = { step: "idle" })}>Done</button></div>
     {:else if flow.step === "failed"}
       <h2>Not paired</h2>
       <p class="error">{flow.text}</p>
-      <button class="btn" onclick={() => (flow = { step: "idle" })}>Back</button>
+      <div class="buttons"><button class="btn" onclick={() => (flow = { step: "idle" })}>Back</button></div>
     {/if}
   </section>
 {:else}
-  <section class="pad">
-    <h3 class="label">Paired</h3>
-    {#if peers.length === 0}
-      <p class="muted">No computer is paired yet.</p>
-    {:else}
-      <ul class="card list">
-        {#each peers as p}
-          <li>
-            <span class={["presence", { here: p.found }]}></span>
-            <div class="who">
-              <span class="name">{p.name}</span>
-              <span class="meta">{osName(p.os)} · <span class="mono">{p.addr ?? "no address yet"}</span></span>
-            </div>
-            <button class="btn small" onclick={() => remove(p)}>Forget</button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
+  <section class="section">
+    <h3>Paired</h3>
+    <div class="rows">
+      {#if peers.length === 0}
+        <p class="row faint">No computer is paired yet.</p>
+      {/if}
+      {#each peers as p}
+        <div class="row">
+          <span class={["presence", { here: p.found }]} title={p.found ? "On the network" : "Not seen"}></span>
+          <span class="grow">{p.name} <span class="faint">{osName(p.os)}</span></span>
+          <span class="mono faint">{p.addr ?? "no address yet"}</span>
+          <button class="link quiet" onclick={() => remove(p)}>Forget</button>
+        </div>
+      {/each}
+    </div>
+    {#if notice}<p class="msg warn">{notice}</p>{/if}
   </section>
 
-  <section class="pad">
-    <div class="between">
-      <h3 class="label">On this network</h3>
+  <section class="section">
+    <h3 class="between">
+      On this network
       <button class="link" onclick={refresh} disabled={searching}>{searching ? "Looking…" : "Look again"}</button>
+    </h3>
+    <div class="rows">
+      {#if found.length === 0}
+        <p class="row faint">{searching ? "Looking for computers running Nexora Bridge…" : "No other computer found. Start Nexora Bridge there, or enter its address below."}</p>
+      {/if}
+      {#each found as d}
+        <div class="row">
+          <span class="presence here"></span>
+          <span class="grow">{d.name} <span class="faint">{osName(d.os)}</span></span>
+          <span class="mono faint">{d.addrs[0]}</span>
+          <button class="link" onclick={() => pair({ id: d.id }, d.name)}>Pair</button>
+        </div>
+      {/each}
+      <form class="row" onsubmit={(e) => { e.preventDefault(); if (validIp) pair({ addr: manual.trim() }, manual.trim()); }}>
+        <input type="text" placeholder="Address, e.g. 192.168.0.100" bind:value={manual} class="mono grow" aria-label="Address" />
+        <button class="link" disabled={!validIp}>Pair</button>
+      </form>
     </div>
-    {#if found.length === 0}
-      <p class="muted">{searching ? "Looking for computers running Nexora Bridge…" : "No other computer found. Start Nexora Bridge there, or enter its address."}</p>
-    {:else}
-      <ul class="card list">
-        {#each found as d}
-          <li>
-            <span class="presence here"></span>
-            <div class="who">
-              <span class="name">{d.name}</span>
-              <span class="meta">{osName(d.os)} · <span class="mono">{d.addrs[0]}</span></span>
-            </div>
-            <button class="btn small primary" onclick={() => pair({ id: d.id }, d.name)}>Pair</button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-    <form class="manual" onsubmit={(e) => { e.preventDefault(); if (validIp) pair({ addr: manual.trim() }, manual.trim()); }}>
-      <input type="text" placeholder="192.168.0.100" bind:value={manual} class="mono" aria-label="Address" />
-      <button class="btn" disabled={!validIp}>Pair by address</button>
-    </form>
-    {#if error}<p class="error">{error}</p>{/if}
+    {#if error}<p class="msg error">{error}</p>{/if}
   </section>
 {/if}
 
 <style>
-  .pad {
-    padding: var(--sp-4) var(--sp-5) 0;
-  }
-
-  h3.label {
-    margin-bottom: var(--sp-2);
-  }
-
   .between {
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-  }
-
-  .link {
-    color: var(--c-accent);
-    font-size: var(--s-small);
-  }
-
-  .muted {
-    color: var(--c-text-muted);
-    margin: 0 0 var(--sp-3);
-  }
-
-  .list {
-    list-style: none;
-    margin: 0 0 var(--sp-3);
-    padding: 0;
-  }
-
-  .list li {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    padding: var(--sp-3) var(--sp-4);
-  }
-
-  .list li + li {
-    border-top: 1px solid var(--c-hairline);
   }
 
   .presence {
@@ -218,78 +186,59 @@
     height: 6px;
     border-radius: 50%;
     background: var(--c-idle);
+    flex: none;
   }
 
   .presence.here {
     background: var(--c-accent);
   }
 
-  .who {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
+  .quiet {
+    color: var(--c-text-muted);
   }
 
-  .name {
-    font-weight: 500;
-  }
-
-  .meta {
-    color: var(--c-text-faint);
+  .msg {
+    padding-top: var(--sp-2);
     font-size: var(--s-small);
-  }
-
-  .btn.small {
-    height: 28px;
-    padding: 0 var(--sp-3);
-    font-size: var(--s-small);
-  }
-
-  .manual {
-    display: flex;
-    gap: var(--sp-2);
-  }
-
-  .manual input {
-    flex: 1;
   }
 
   .pairing {
     padding: var(--sp-6) var(--sp-5);
     display: flex;
     flex-direction: column;
-    align-items: center;
-    text-align: center;
+    align-items: flex-start;
     gap: var(--sp-3);
   }
 
   .pairing h2 {
-    font-size: var(--s-title);
-    font-weight: 600;
+    font-size: var(--s-heading);
+    line-height: 1.2;
   }
 
-  .row {
+  .buttons {
     display: flex;
     gap: var(--sp-2);
+    padding-top: var(--sp-2);
   }
 
-  .error {
-    color: var(--c-error);
+  .waiting {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--s-small);
   }
 
-  .spinner {
-    width: 28px;
-    height: 28px;
+  .dot {
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    border: 1.5px solid var(--c-hairline);
-    border-top-color: var(--c-accent);
-    animation: spin 0.9s linear infinite;
-    margin: var(--sp-3);
+    background: var(--c-text-faint);
+    animation: breathe 1.6s ease-in-out infinite;
   }
 
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
+  @keyframes breathe {
+    50% {
+      opacity: 0.25;
     }
   }
 </style>

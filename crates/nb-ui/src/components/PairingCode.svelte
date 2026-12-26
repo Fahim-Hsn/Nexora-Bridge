@@ -19,21 +19,15 @@
   .code {
     display: flex;
     align-items: center;
-    font-size: var(--s-display);
+    font-size: 44px;
     font-weight: 500;
-    letter-spacing: 0.12em;
+    letter-spacing: 0.06em;
     color: var(--c-text);
-    padding: var(--sp-3) var(--sp-5);
-    border: 1px solid var(--c-hairline);
-    border-radius: var(--r-large);
-    background: var(--c-surface);
+    padding: var(--sp-2) 0;
   }
 
   .gap {
-    width: 1px;
-    height: 28px;
-    background: var(--c-hairline);
-    margin: 0 var(--sp-4) 0 var(--sp-3);
+    width: var(--sp-4);
   }
 
   .linked .end {

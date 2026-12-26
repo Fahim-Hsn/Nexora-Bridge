@@ -1,6 +1,4 @@
 // Fonts are bundled with the app (no CDN): Latin for the UI, Bengali for Bangla names.
-import "@fontsource/space-grotesk/latin-500.css";
-import "@fontsource/space-grotesk/latin-600.css";
 import "@fontsource/inter/latin-400.css";
 import "@fontsource/inter/latin-500.css";
 import "@fontsource/inter/latin-600.css";
