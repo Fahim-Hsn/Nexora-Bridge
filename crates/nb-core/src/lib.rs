@@ -14,7 +14,7 @@ pub mod session;
 pub mod status;
 pub mod target;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -49,6 +49,29 @@ pub struct Link {
     /// What the UI sees of each direction.
     pub outgoing: Arc<status::Direction>,
     pub incoming: Arc<status::Direction>,
+    /// The UI locked the cursor to this machine.
+    pub locked: AtomicBool,
+    /// A switch the UI asked for and the router has not done yet: one of [`Switch`].
+    pub switch: AtomicU8,
+}
+
+/// What the UI can ask the router for, see [`Link::switch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Switch {
+    None = 0,
+    ToPeer = 1,
+    ToLocal = 2,
+}
+
+impl Switch {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ToPeer,
+            2 => Self::ToLocal,
+            _ => Self::None,
+        }
+    }
 }
 
 impl Link {
@@ -57,6 +80,20 @@ impl Link {
         if let Some(clipboard) = self.clipboard.get() {
             let _ = clipboard.try_send(way);
         }
+    }
+
+    /// Ask the router for a switch. Control comes home at once if the peer controls this
+    /// machine; that half works without a router too.
+    pub fn request(&self, switch: Switch) {
+        if switch == Switch::ToLocal && self.controlled.load(Ordering::SeqCst) {
+            self.hand_back.store(true, Ordering::SeqCst);
+        }
+        self.switch.store(switch as u8, Ordering::SeqCst);
+    }
+
+    /// The switch asked for since the last call.
+    pub fn take_switch(&self) -> Switch {
+        Switch::from_u8(self.switch.swap(0, Ordering::SeqCst))
     }
 
     /// For the platform's power notifications. Only counts, so it never blocks.

@@ -1,25 +1,30 @@
 //! The IPC server over a real named pipe or Unix socket, with a test client.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nb_core::config::Config;
 use nb_core::ipc::{self, code, Client, Context, Device, PeerView};
 use nb_core::layout::Side;
 use nb_core::session::Session;
-use nb_core::Link;
+use nb_core::{Link, Switch};
 use nb_platform::Display;
 use serde_json::{json, Value};
 
 /// A name of its own for every test, so tests and a running daemon never meet.
-fn endpoint() -> String {
+fn unique() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
-    let name = format!(
+    format!(
         "nexora-bridge-test-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
-    );
+    )
+}
+
+fn endpoint() -> String {
+    let name = unique();
     if cfg!(windows) {
         name
     } else {
@@ -33,6 +38,8 @@ fn endpoint() -> String {
 struct Daemon {
     endpoint: String,
     link: Arc<Link>,
+    /// Stands in for the settings folder.
+    dir: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -43,12 +50,15 @@ impl Drop for Daemon {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 fn daemon() -> Daemon {
     let endpoint = endpoint();
     let link = Arc::new(Link::default());
+    let dir = std::env::temp_dir().join(unique());
+    std::fs::create_dir_all(&dir).unwrap();
     let context = Context {
         link: link.clone(),
         device: Device {
@@ -57,8 +67,9 @@ fn daemon() -> Daemon {
             os: "windows".into(),
         },
         mode: "link",
-        config: Config::default(),
-        peer_side: Side::Left,
+        config: Mutex::new(Config::default()),
+        peer_side: Mutex::new(Side::Left),
+        dir: Some(dir.clone()),
         peers: Box::new(|| {
             vec![PeerView {
                 id: "b6aef90cc75c68ebe94bc25d326b7906".into(),
@@ -85,6 +96,7 @@ fn daemon() -> Daemon {
     Daemon {
         endpoint,
         link,
+        dir,
         stop,
         thread: Some(thread),
     }
@@ -149,7 +161,7 @@ fn mistakes_get_the_documented_codes() {
     let mut ui = Client::connect(&d.endpoint).unwrap();
     let answer = ui.call("no.such", Value::Null).unwrap();
     assert_eq!(error_code(&answer), code::METHOD_NOT_FOUND);
-    let answer = ui.call("control.switch", json!({"to": "peer"})).unwrap();
+    let answer = ui.call("diag.run", Value::Null).unwrap();
     assert_eq!(error_code(&answer), code::UNSUPPORTED);
 
     // Not JSON-RPC: answered, and the connection stays.
@@ -233,4 +245,93 @@ fn set_rtt(link: &Link, rtt_us: u64) {
 fn a_second_daemon_cannot_take_the_endpoint() {
     let d = daemon();
     assert!(ipc::bind(&d.endpoint).is_err());
+}
+
+#[test]
+fn the_ui_switches_and_locks() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+
+    // Not controlling anything yet.
+    let answer = ui.call("control.switch", json!({"to": "peer"})).unwrap();
+    assert_eq!(error_code(&answer), code::NOT_PAIRED);
+    let mut session = Session::new("outgoing", Instant::now()).shown_in(d.link.outgoing.clone());
+    let answer = ui.call("control.switch", json!({"to": "peer"})).unwrap();
+    assert_eq!(error_code(&answer), code::PEER_UNREACHABLE);
+
+    session.connected(Instant::now(), "test");
+    result(ui.call("control.switch", json!({"to": "peer"})).unwrap());
+    assert_eq!(d.link.take_switch(), Switch::ToPeer);
+    result(ui.call("control.switch", json!({"to": "local"})).unwrap());
+    assert_eq!(d.link.take_switch(), Switch::ToLocal);
+    let answer = ui.call("control.switch", json!({"to": "up"})).unwrap();
+    assert_eq!(error_code(&answer), code::INVALID_PARAMS);
+
+    result(ui.call("control.lock", json!({"locked": true})).unwrap());
+    assert!(d.link.locked.load(Ordering::Relaxed));
+    result(ui.call("control.lock", json!({"locked": false})).unwrap());
+    assert!(!d.link.locked.load(Ordering::Relaxed));
+    let answer = ui.call("control.lock", json!({})).unwrap();
+    assert_eq!(error_code(&answer), code::INVALID_PARAMS);
+}
+
+#[test]
+fn config_set_checks_everything_then_writes() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    let file = d.dir.join(nb_core::config::FILE);
+
+    // Mistakes: nothing is written, and the message names the field.
+    for bad in [
+        json!({"colour": "blue"}),
+        json!({"port": "fast"}),
+        json!({"return_hotkeys": ["Ctrl+Nope"]}),
+    ] {
+        let answer = ui.call("config.set", bad.clone()).unwrap();
+        assert_eq!(error_code(&answer), code::INVALID_CONFIG, "{bad}");
+        assert!(!file.exists(), "{bad}");
+    }
+    let answer = ui.call("config.set", json!({"colour": 1})).unwrap();
+    assert!(answer["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("colour"));
+
+    let answer = result(
+        ui.call("config.set", json!({"clipboard_mb": 10, "port": 47200}))
+            .unwrap(),
+    );
+    assert_eq!(
+        answer,
+        json!({"ok": true, "restart_needed": ["clipboard_mb"]})
+    );
+    let written = Config::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written.settings().clipboard_mb, 10);
+    assert_eq!(written.settings().port, 47200);
+
+    // config.get shows what was saved.
+    let config = result(ui.call("config.get", Value::Null).unwrap());
+    assert_eq!(config["clipboard_mb"], 10);
+    assert_eq!(config["remap"].as_object().unwrap().len(), 4);
+}
+
+#[test]
+fn layout_set_saves_the_side() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+
+    let answer = ui
+        .call("layout.set", json!({"peer_side": "above"}))
+        .unwrap();
+    assert_eq!(error_code(&answer), code::INVALID_PARAMS);
+
+    let answer = result(
+        ui.call("layout.set", json!({"peer_side": "right"}))
+            .unwrap(),
+    );
+    assert_eq!(answer, json!({"ok": true, "restart_needed": true}));
+    let saved = nb_core::layout::Layout::load(&d.dir).unwrap();
+    assert_eq!(saved.peer_side, Side::Right);
+    let layout = result(ui.call("layout.get", Value::Null).unwrap());
+    assert_eq!(layout["peer_side"], "right");
 }

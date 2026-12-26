@@ -15,7 +15,7 @@ use crate::layout::NORM_MAX;
 use crate::router::{Action, ReturnReason, Router};
 use crate::session::Session;
 use crate::status::Direction;
-use crate::{Link, Seen, HEARTBEAT, PEER_TIMEOUT};
+use crate::{Link, Seen, Switch, HEARTBEAT, PEER_TIMEOUT};
 
 /// Time between pings until the peer answers.
 const FIRST_PING: Duration = Duration::from_millis(100);
@@ -109,6 +109,14 @@ pub fn run(
         router.set_controlled(link.controlled.load(Ordering::SeqCst), &mut |a| {
             perform(a, net, capture, link);
         });
+        router.set_locked(link.locked.load(Ordering::Relaxed));
+        match link.take_switch() {
+            Switch::ToPeer => router.switch_to_peer(&mut |a| perform(a, net, capture, link)),
+            Switch::ToLocal => router.return_home(ReturnReason::Requested, &mut |a| {
+                perform(a, net, capture, link)
+            }),
+            Switch::None => {}
+        }
 
         follow(&mut session, router, link, now);
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
