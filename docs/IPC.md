@@ -134,7 +134,7 @@ No params. Result:
 ```
 
 - `peer_side`: where the other computer is, seen from this one: `"left"` or `"right"`. Top and bottom come with multi-monitor layouts in v1.0.
-- `local`: this computer's displays in its own pixels. `peer`: the other computer's, as it last reported them, or `[]` when it never connected.
+- `local`: this computer's displays in the OS's own units: points on macOS (`scale` 2.0 means two pixels per point), physical pixels on Windows (`scale` is the DPI setting, for information). `peer`: the other computer's, in its units. No message carries them yet, so it is `[]` in v0.6; they come with multi-monitor layouts in v1.0.
 
 ### layout.set
 
