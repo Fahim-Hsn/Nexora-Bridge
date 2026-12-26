@@ -68,7 +68,7 @@ export function fakeTransport(): Transport {
       incoming: peer ? dir(inState, false) : null,
       controlled: false,
       clipboard: { enabled: config.clipboard_mb > 0, limit_mb: config.clipboard_mb },
-      input: { capture: true, last_event_ms: 12, permission: "granted" },
+      input: { capture: true, last_event_ms: 12, permission: params.has("permission") ? "missing" : "granted" },
     };
   };
 
