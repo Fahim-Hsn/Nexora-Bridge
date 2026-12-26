@@ -40,6 +40,8 @@ const SOCKET: &str = "nb.sock";
 const LOOK: Duration = Duration::from_millis(100);
 /// Round trips are pushed at most this often.
 const RTT_EVERY: Duration = Duration::from_millis(500);
+/// How often a subscription looks for other mouse sharing programs.
+const KVM_EVERY: Duration = Duration::from_secs(5);
 /// How often `activity` is pushed while a direction is active.
 const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
 /// Lines waiting for a slow UI. A UI that falls this far behind is cut off.
@@ -108,6 +110,8 @@ pub struct Context {
     pub discover: Box<dyn Fn() -> Vec<Found> + Send + Sync>,
     /// `None`: this daemon cannot pair (no device key it may share, as on loopback).
     pub pairing: Option<Arc<Pairing>>,
+    /// Other mouse and keyboard sharing programs that run now. `None`: it cannot tell.
+    pub other_kvm: Box<dyn Fn() -> Option<Vec<&'static str>> + Send + Sync>,
     pub diag: crate::diag::Diag,
 }
 
@@ -611,6 +615,7 @@ fn push_status(current: &Current, subscribed: &AtomicBool, out: &Sender<String>)
     let mut rtt_pushed: Option<Instant> = None;
     let mut clips_seen = snapshot.link.clip.count();
     let mut counted = (Instant::now(), events(&snapshot.link));
+    let mut kvm_looked = Instant::now();
     while subscribed.load(Ordering::Relaxed) {
         let newer = current.get();
         if !Arc::ptr_eq(&newer, &context) {
@@ -637,6 +642,10 @@ fn push_status(current: &Current, subscribed: &AtomicBool, out: &Sender<String>)
                 }
             }
             counted = (Instant::now(), now);
+        }
+        if kvm_looked.elapsed() >= KVM_EVERY {
+            snapshot.status["other_kvm"] = json!((context.other_kvm)().unwrap_or_default());
+            kvm_looked = Instant::now();
         }
         // The pause shows in `status`; the snapshot does not see it change.
         snapshot.status["clipboard"]["enabled"] =
@@ -706,6 +715,7 @@ fn status(context: &Context) -> Value {
         "device": {"id": context.device.id, "name": context.device.name, "os": context.device.os},
         "mode": context.mode,
         "peer": peer,
+        "other_kvm": (context.other_kvm)().unwrap_or_default(),
         "clipboard": {
             "enabled": config.clipboard_limit > 0 && !context.link.clip.is_paused(),
             "limit_mb": config.settings().clipboard_mb,

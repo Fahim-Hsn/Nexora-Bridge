@@ -67,6 +67,7 @@ No params. Result:
     "addr": "192.168.0.8",
     "found": true
   },
+  "other_kvm": [],
   "outgoing": {"state": "active", "since_ms": 1532, "rtt_us": 2400},
   "incoming": {"state": "connected", "since_ms": 60211, "rtt_us": null},
   "controlled": false,
@@ -77,6 +78,7 @@ No params. Result:
 
 - `mode`: `"link"`, `"peer"` (control the other computer only), `"listen"` (be controlled only) or `"idle"` (not paired yet; the daemon still serves IPC so the UI can pair). `--link` without a paired computer starts `idle`; once a pairing is saved, from the UI or with `--pair`, it goes on as `link` on the same connections: the next `status` shows the new mode.
 - `peer`: `null` when not paired. `found`: seen on the LAN through mDNS right now. `addr`: the address in use or last known, or `null`.
+- `other_kvm`: other mouse and keyboard sharing programs running on this computer, such as `["Barrier"]`; empty when there is none or the computer cannot tell.
 - `since_ms`: time in the current state. `rtt_us`: last round trip, only where this side pings (`outgoing`), else `null`.
 - `controlled`: the other computer controls this one right now.
 - `input.permission`: `"granted"`, `"missing"` (macOS without Accessibility or Input Monitoring) or `"n/a"`.
@@ -171,7 +173,7 @@ No params. Runs the health checks one after the other. Result at once: `{"starte
 {"method": "diag", "params": {"done": true}}
 ```
 
-Checks, in this order: `peer_found`, `connection` (collects round trips for 5 s; detail has p50/p95/p99, `warn` above 10 ms), `packet_loss` (`skipped` in v0.6: not measured yet), `input_capture` (time since the last event; `warn` after 60 s quiet), `permissions` (macOS), `firewall` (Windows: `fail` when this computer reaches the other but not the other way round). A run takes about 6 s. `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `restart_daemon`. Errors: `busy`.
+Checks, in this order: `peer_found`, `connection` (collects round trips for 5 s; detail has p50/p95/p99, `warn` above 10 ms), `packet_loss` (`skipped` in v0.6: not measured yet), `input_capture` (time since the last event; `warn` after 60 s quiet), `other_kvm` (`warn` while Barrier, Synergy, Input Leap or Deskflow shares the mouse on this computer), `permissions` (macOS), `firewall` (Windows: `fail` when this computer reaches the other but not the other way round). A run takes about 6 s. `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `restart_daemon`. Errors: `busy`.
 
 ### diag.export
 

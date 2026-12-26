@@ -94,6 +94,26 @@ pub fn clipboard() -> Result<Box<dyn Clipboard>> {
     Err(nb_platform::PlatformError::Unsupported)
 }
 
+/// Other mouse and keyboard sharing programs that run now. `None`: this computer cannot tell.
+pub fn other_kvm() -> Option<Vec<&'static str>> {
+    running_programs().ok().map(nb_platform::other_kvm)
+}
+
+#[cfg(windows)]
+fn running_programs() -> Result<Vec<String>> {
+    nb_platform_win::running_programs()
+}
+
+#[cfg(target_os = "macos")]
+fn running_programs() -> Result<Vec<String>> {
+    Ok(nb_platform_mac::process_names())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn running_programs() -> Result<Vec<String>> {
+    Err(nb_platform::PlatformError::Unsupported)
+}
+
 /// Screens of this machine.
 pub struct Screens;
 

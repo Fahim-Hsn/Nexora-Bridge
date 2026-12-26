@@ -10,6 +10,7 @@
     { id: "connection", title: "Connection and round trip" },
     { id: "packet_loss", title: "No packets lost" },
     { id: "input_capture", title: "Mouse and keyboard are read" },
+    { id: "other_kvm", title: "No other mouse sharing program" },
     { id: "permissions", title: "macOS permissions" },
     { id: "firewall", title: "Windows firewall" },
   ];

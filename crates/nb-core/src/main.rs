@@ -60,6 +60,13 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         config.port = port;
     }
 
+    if let Some(others) = platform::other_kvm().filter(|o| !o.is_empty()) {
+        tracing::warn!(
+            "{} is running too and can disturb the mouse at the edge: quit it",
+            others.join(" and ")
+        );
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
@@ -315,6 +322,7 @@ fn serve_ui(
         displays: Box::new(|| platform::Screens.displays()),
         discover: Box::new(discover),
         pairing: Some(pairing),
+        other_kvm: Box::new(platform::other_kvm),
         diag: Default::default(),
     };
     if let Some(ui) = ui {

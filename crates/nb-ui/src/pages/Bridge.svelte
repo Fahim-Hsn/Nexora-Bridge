@@ -135,6 +135,14 @@
   </section>
 {/if}
 
+{#if s?.other_kvm?.length}
+  <section class="pad">
+    <p class="notice">
+      {s.other_kvm.join(" and ")} is running too and can disturb the mouse at the edge. Quit it while you use Nexora Bridge.
+    </p>
+  </section>
+{/if}
+
 <style>
   .hero {
     padding: var(--sp-4) var(--sp-5) 0;
@@ -280,6 +288,7 @@
 
   .notice {
     width: 100%;
+    margin: 0;
     text-align: left;
     padding: var(--sp-3) var(--sp-4);
     border: 1px solid var(--c-warning);

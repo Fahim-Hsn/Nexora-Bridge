@@ -60,11 +60,12 @@ fn outcome(status: &'static str, detail: impl Into<String>) -> Outcome {
 
 type CheckFn = fn(&Context) -> Outcome;
 
-const CHECKS: [(&str, CheckFn); 6] = [
+const CHECKS: [(&str, CheckFn); 7] = [
     ("peer_found", peer_found),
     ("connection", connection),
     ("packet_loss", packet_loss),
     ("input_capture", input_capture),
+    ("other_kvm", other_kvm),
     ("permissions", permissions),
     ("firewall", firewall),
 ];
@@ -169,6 +170,20 @@ fn input_capture(context: &Context) -> Outcome {
             ),
         ),
         Some(age) => outcome("ok", format!("last input {:.1} s ago", age as f64 / 1000.0)),
+    }
+}
+
+fn other_kvm(context: &Context) -> Outcome {
+    match (context.other_kvm)() {
+        None => outcome("skipped", "not checked on this computer"),
+        Some(others) if others.is_empty() => outcome("ok", "none is running"),
+        Some(others) => outcome(
+            "warn",
+            format!(
+                "{} is running and can disturb the mouse at the edge: quit it",
+                others.join(" and ")
+            ),
+        ),
     }
 }
 
