@@ -57,6 +57,8 @@ pub struct Link {
     pub switch: AtomicU8,
     /// [`status::uptime_ms`] + 1 at the last captured input event; 0: none yet.
     pub last_input: AtomicU64,
+    /// What crossed on the clipboard, and the pause from the UI.
+    pub clip: Arc<clipboard::Activity>,
 }
 
 /// What the UI can ask the router for, see [`Link::switch`].

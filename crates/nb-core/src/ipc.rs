@@ -378,6 +378,26 @@ fn call(
             }
             Ok(json!({"subscribed": true}))
         }
+        "clipboard.get" => {
+            let config = context.config();
+            let recent: Vec<Value> = context.link.clip.recent().iter().map(crossed).collect();
+            Ok(json!({
+                "enabled": config.clipboard_limit > 0 && !context.link.clip.is_paused(),
+                "limit_mb": config.settings().clipboard_mb,
+                "recent": recent,
+            }))
+        }
+        "clipboard.set" => {
+            let enabled = param(params, "enabled", Value::as_bool)?;
+            if enabled && context.config().clipboard_limit == 0 {
+                return Err((
+                    code::INVALID_CONFIG,
+                    "clipboard_mb: 0 turns the sync off; set it with config.set and restart".into(),
+                ));
+            }
+            context.link.clip.set_paused(!enabled);
+            Ok(json!({"ok": true}))
+        }
         "status.unsubscribe" => {
             subscribed.store(false, Ordering::Relaxed);
             Ok(json!({"subscribed": false}))
@@ -587,11 +607,26 @@ fn push_status(current: &Current, subscribed: &AtomicBool, out: &Sender<String>)
     let mut last: Option<Value> = None;
     let mut rtt_samples = snapshot.link.outgoing.read().map(|v| v.rtt_samples);
     let mut rtt_pushed: Option<Instant> = None;
+    let mut clips_seen = snapshot.link.clip.count();
     while subscribed.load(Ordering::Relaxed) {
         let newer = current.get();
         if !Arc::ptr_eq(&newer, &context) {
             context = newer;
             snapshot = context.snapshot();
+            clips_seen = snapshot.link.clip.count();
+        }
+        // The pause shows in `status`; the snapshot does not see it change.
+        snapshot.status["clipboard"]["enabled"] =
+            json!(context.config().clipboard_limit > 0 && !snapshot.link.clip.is_paused());
+        let clips = snapshot.link.clip.count();
+        if clips != clips_seen {
+            for item in snapshot.link.clip.since(clips_seen) {
+                let n = json!({"jsonrpc": "2.0", "method": "clipboard", "params": crossed(&item)});
+                if !push(out, n) {
+                    return;
+                }
+            }
+            clips_seen = clips;
         }
         let mut now = snapshot.status.clone();
         refresh(&mut now, &snapshot.link);
@@ -649,7 +684,7 @@ fn status(context: &Context) -> Value {
         "mode": context.mode,
         "peer": peer,
         "clipboard": {
-            "enabled": config.clipboard_limit > 0,
+            "enabled": config.clipboard_limit > 0 && !context.link.clip.is_paused(),
             "limit_mb": config.settings().clipboard_mb,
         },
     });
@@ -788,6 +823,11 @@ fn remove(params: &Value, context: &Context) -> Answer {
     }
     // The running connections end at the next restart (hot reload comes in v1.0).
     Ok(json!({"removed": removed, "restart_needed": removed && context.mode != "idle"}))
+}
+
+fn crossed(c: &crate::clipboard::Crossed) -> Value {
+    let dir = if c.sent { "sent" } else { "received" };
+    json!({"dir": dir, "kind": c.kind, "bytes": c.bytes, "t_ms": c.t_ms})
 }
 
 fn peers(context: &Context) -> Vec<Value> {
