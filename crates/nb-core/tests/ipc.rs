@@ -547,6 +547,22 @@ fn connected_uis_carry_on_when_an_idle_daemon_starts_linking() {
 fn diag_runs_every_check_in_order_once_at_a_time() {
     let d = daemon();
     let mut ui = Client::connect(&d.endpoint).unwrap();
+    // A connected session with heartbeats: the connection check samples them for 5 s, so a
+    // second run surely finds the first one going.
+    let mut session = Session::new("outgoing", Instant::now()).shown_in(d.link.outgoing.clone());
+    session.connected(Instant::now(), "test");
+    let beating = Arc::new(AtomicBool::new(true));
+    let heart = {
+        let (link, beating) = (d.link.clone(), beating.clone());
+        std::thread::spawn(move || {
+            let mut rtt = 2000;
+            while beating.load(Ordering::Relaxed) {
+                set_rtt(&link, rtt);
+                rtt += 100;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
     assert_eq!(
         result(ui.call("diag.run", Value::Null).unwrap()),
         json!({"started": true})
@@ -580,11 +596,15 @@ fn diag_runs_every_check_in_order_once_at_a_time() {
     );
     assert_eq!(finished[0]["status"], "ok");
     assert_eq!(finished[0]["detail"], "Mac at 192.168.0.8");
-    assert_eq!(
-        finished[1]["status"], "fail",
-        "no session in this test daemon"
+    assert_eq!(finished[1]["status"], "ok", "{}", finished[1]);
+    let detail = finished[1]["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("p50 ") && detail.contains("round trips"),
+        "{detail}"
     );
     assert_eq!(finished[2]["status"], "skipped");
+    beating.store(false, Ordering::Relaxed);
+    heart.join().unwrap();
     // Free again.
     result(ui.call("diag.run", Value::Null).unwrap());
 }
