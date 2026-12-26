@@ -154,6 +154,12 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         ) {
             self.link.incoming.count_event();
         }
+        // Not while a key is held: its release has to become the same key as its press.
+        if self.link.remap.is_full() && !self.held.any() {
+            if let Some(remap) = self.link.remap.take() {
+                self.remap = remap;
+            }
+        }
         let result = match *msg {
             Msg::Motion { dx, dy, .. } => {
                 let before = self.injector.cursor_pos();
@@ -740,6 +746,35 @@ mod tests {
         assert!(r.inject_failed, "still quiet until the next visit");
         r.handle(&enter, false, now);
         assert!(!r.inject_failed);
+    }
+
+    #[test]
+    fn a_new_remap_waits_until_no_key_is_held() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let link = r.link();
+        let mut key = |down| {
+            let msg = Msg::Key {
+                hid: 0xE0,
+                down,
+                mods: 0,
+            };
+            r.handle(&msg, false, now);
+        };
+        key(true);
+        link.remap
+            .put(crate::config::Config::parse("[remap]").unwrap().remap);
+        key(false);
+        key(true);
+        key(false);
+        assert_eq!(
+            r.injector.0,
+            [
+                Did::Key(0xE3, true),
+                Did::Key(0xE3, false),
+                Did::Key(0xE0, true),
+                Did::Key(0xE0, false),
+            ]
+        );
     }
 
     #[test]

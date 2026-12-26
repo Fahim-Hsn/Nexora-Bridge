@@ -1,6 +1,6 @@
 # Configuration
 
-`config.toml` is optional, and so is every setting in it. The daemon reads it when it starts, and does not start if there is a mistake in it.
+`config.toml` is optional, and so is every setting in it. The daemon reads it when it starts, and does not start if there is a mistake in it. While it runs, it notices changes within a second and uses them at once; only a new `port` waits for a restart. A mistake made then is logged, and the settings stay as they were.
 
 | OS | Path |
 |---|---|

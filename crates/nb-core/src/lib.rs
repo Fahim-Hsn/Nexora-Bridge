@@ -10,6 +10,7 @@ pub mod logs;
 pub mod pairing;
 pub mod peers;
 pub mod receiver;
+pub mod reload;
 pub mod router;
 pub mod sender;
 pub mod session;
@@ -24,7 +25,9 @@ use crossbeam_channel::Sender;
 use nb_platform::PowerEvent;
 
 use crate::clipboard::Leaving;
+use crate::config::{Hotkey, Remap};
 use crate::layout::{Layout, SharedLayout};
+use crate::reload::Mailbox;
 
 /// How often the sending side pings.
 pub const HEARTBEAT: Duration = Duration::from_millis(500);
@@ -49,6 +52,11 @@ pub struct Link {
     pub permission_lost: AtomicU32,
     /// Set when the clipboard is synced.
     pub clipboard: OnceLock<Sender<Leaving>>,
+    /// The same for a new size limit, in bytes.
+    pub clip_limit: OnceLock<Sender<usize>>,
+    /// Changed settings: new return hotkeys for the router, a new remap for the receiver.
+    pub hotkeys: Mailbox<Vec<Hotkey>>,
+    pub remap: Mailbox<Remap>,
     /// Where the peer is. The UI and the peer change it, the router and the receiver follow.
     pub layout: SharedLayout,
     /// What the UI sees of each direction.

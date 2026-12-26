@@ -17,6 +17,7 @@ use nb_core::layout::Layout;
 use nb_core::pairing::{self, Pairing};
 use nb_core::peers::{self, Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
+use nb_core::reload::Watch;
 use nb_core::router::Router;
 use nb_core::target::Target;
 use nb_core::{clipboard, ipc, logs, sender, Link};
@@ -59,6 +60,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
     if let Some(port) = args.port {
         config.port = port;
     }
+    *settings().lock().unwrap_or_else(|e| e.into_inner()) = config.clone();
 
     if let Some(others) = platform::other_kvm().filter(|o| !o.is_empty()) {
         tracing::warn!(
@@ -98,6 +100,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             let _power = watch_power(receiver.link());
             watch_permission(receiver.link());
             keep_layout(receiver.link());
+            watch_config(receiver.link());
             // On loopback anyone on this computer could connect; tools need no clipboard.
             if !dry_run && allow != Allow::Loopback {
                 sync_clipboard(&config, &receiver.link(), None, net.clipboard());
@@ -123,11 +126,28 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             let _power = watch_power(link.clone());
             watch_permission(link.clone());
             keep_layout(link.clone());
+            watch_config(link.clone());
             control(&identity, &target, discovery, config, None, &link, &stop)?
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     Ok(())
+}
+
+/// The settings as they are now. The UI and config.toml change them while the daemon runs.
+fn settings() -> Arc<Mutex<Config>> {
+    static SETTINGS: std::sync::OnceLock<Arc<Mutex<Config>>> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(Arc::default).clone()
+}
+
+/// Without it, edits by hand count after a restart.
+fn watch_config(link: Arc<Link>) {
+    let Some(dir) = nb_core::config::dir() else {
+        return;
+    };
+    if let Err(e) = Watch::new(settings()).start(dir, link) {
+        tracing::warn!("changes in config.toml are not noticed: {e}");
+    }
 }
 
 /// Ends the daemon when set: by Ctrl+C, by the UI, or when one half of it fails.
@@ -140,7 +160,7 @@ type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
 
 /// Both directions. The receiver has its own thread, so that injecting never waits for
 /// capturing.
-fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
+fn link(ip: Option<IpAddr>, mut config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
     let identity = Arc::new(identity()?);
     let (ui, announced) = if ip.is_none_or(|ip| !ip.is_loopback()) && Peers::load()?.is_empty() {
         match idle(&identity, &config, stop) {
@@ -152,6 +172,11 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     };
     let Some((ui, announced)) = wait_for_permission(&identity, &config, stop, ui, announced) else {
         return Ok(());
+    };
+    // The UI may have changed them during the wait. The port is announced already.
+    config = Config {
+        port: config.port,
+        ..settings().lock().unwrap_or_else(|e| e.into_inner()).clone()
     };
     let target = Target::choose(ip, &Peers::load()?)?;
     let discovery = target
@@ -177,6 +202,7 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     let _power = watch_power(link.clone());
     watch_permission(link.clone());
     keep_layout(link.clone());
+    watch_config(link.clone());
     let clips = net.clipboard();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
@@ -387,13 +413,14 @@ fn serve_ui(
             os: std::env::consts::OS.into(),
         },
         mode,
-        config: Mutex::new(config.clone()),
+        config: settings(),
         dir: nb_core::config::dir(),
         peers: Box::new(peers),
         displays: Box::new(|| platform::Screens.displays()),
         discover: Box::new(discover),
         pairing: Some(pairing),
         other_kvm: Box::new(platform::other_kvm),
+        public_network: Box::new(platform::public_network),
         diag: Default::default(),
         stop: stop_flag(),
     };
@@ -473,7 +500,6 @@ fn sync_clipboard(
     let limit = config.clipboard_limit;
     if limit == 0 {
         tracing::info!("the clipboard is not synced: turned off in config.toml");
-        return;
     }
     let started = platform::clipboard()
         .map_err(anyhow::Error::from)

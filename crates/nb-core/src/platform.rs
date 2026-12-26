@@ -99,6 +99,16 @@ pub fn other_kvm() -> Option<Vec<&'static str>> {
     running_programs().ok().map(nb_platform::other_kvm)
 }
 
+/// Whether the firewall treats a connected network as public. Only Windows tells networks apart.
+pub fn public_network() -> bool {
+    #[cfg(windows)]
+    return nb_platform_win::on_public_network()
+        .inspect_err(|e| tracing::warn!("the kind of network is not known: {e}"))
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(windows)]
 fn running_programs() -> Result<Vec<String>> {
     nb_platform_win::running_programs()

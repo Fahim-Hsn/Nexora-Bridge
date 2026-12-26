@@ -212,12 +212,20 @@ fn firewall(context: &Context) -> Outcome {
         state(context.link.incoming.read()),
         state(context.link.outgoing.read()),
     );
+    let public = !up(incoming) && (context.public_network)();
     match (incoming, up(incoming), up(outgoing)) {
         (None, ..) => outcome(
             "skipped",
             format!("nothing comes in in {} mode", context.mode),
         ),
         (_, true, _) => outcome("ok", "the other computer reaches this one"),
+        (_, false, out) if public => Outcome {
+            status: if out { "fail" } else { "warn" },
+            detail: "Windows treats this network as public and lets nobody connect: if it is \
+                     your own, set it to private"
+                .into(),
+            fix: Some("open_network_settings"),
+        },
         (_, false, true) => Outcome {
             status: "fail",
             detail: "this computer reaches the other, but not the other way round: allow \

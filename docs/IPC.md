@@ -162,7 +162,7 @@ Names and rules as in CONFIG.md.
 
 ### config.set
 
-Params: the same object; fields that are left out keep their value. Checks everything first, then writes `config.toml`. Result: `{"ok": true, "restart_needed": ["port"]}`: the fields that only take effect after a restart (hot reload of the rest comes in v1.0; until then this lists every field that changed). Errors: `invalid_config`, `io`.
+Params: the same object; fields that are left out keep their value. Checks everything first, then writes `config.toml`. Result: `{"ok": true, "restart_needed": ["port"]}`: the fields that only take effect after a restart, which is only `port`. The rest counts at once, a new `remap` as soon as no key is held. Errors: `invalid_config`, `io`.
 
 ### diag.run
 
@@ -175,7 +175,7 @@ No params. Runs the health checks one after the other. Result at once: `{"starte
 {"method": "diag", "params": {"done": true}}
 ```
 
-Checks, in this order: `peer_found`, `connection` (collects round trips for 5 s; detail has p50/p95/p99, `warn` above 10 ms), `packet_loss` (`skipped` in v0.6: not measured yet), `input_capture` (time since the last event; `warn` after 60 s quiet), `other_kvm` (`warn` while Barrier, Synergy, Input Leap or Deskflow shares the mouse on this computer), `permissions` (macOS), `firewall` (Windows: `fail` when this computer reaches the other but not the other way round). A run takes about 6 s. `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `restart_daemon`. Errors: `busy`.
+Checks, in this order: `peer_found`, `connection` (collects round trips for 5 s; detail has p50/p95/p99, `warn` above 10 ms), `packet_loss` (`skipped` in v0.6: not measured yet), `input_capture` (time since the last event; `warn` after 60 s quiet), `other_kvm` (`warn` while Barrier, Synergy, Input Leap or Deskflow shares the mouse on this computer), `permissions` (macOS), `firewall` (Windows: `fail` when this computer reaches the other but not the other way round; names a network that Windows calls public as the cause). A run takes about 6 s. `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `open_network_settings`, `restart_daemon`. Errors: `busy`.
 
 ### diag.export
 

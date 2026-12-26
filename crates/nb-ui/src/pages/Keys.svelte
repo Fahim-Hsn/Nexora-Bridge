@@ -60,7 +60,7 @@
       const r = await live.daemon!.call("config.set", config);
       saved = structuredClone($state.snapshot(config)) as Config;
       restart = r.restart_needed.length > 0;
-      notice = restart ? "Saved. Restart Nexora Bridge to use the new settings." : "Saved.";
+      notice = restart ? "Saved. Restart Nexora Bridge to use the new port." : "Saved.";
     } catch (e) {
       error = describe(e);
     }

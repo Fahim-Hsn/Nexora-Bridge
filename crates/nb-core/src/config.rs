@@ -76,7 +76,12 @@ impl Config {
         let Some(path) = path() else {
             return Ok(Self::default());
         };
-        let text = match std::fs::read_to_string(&path) {
+        Self::load_from(&path)
+    }
+
+    /// Read this file, or use the defaults if it does not exist.
+    pub fn load_from(path: &std::path::Path) -> anyhow::Result<Self> {
+        let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),

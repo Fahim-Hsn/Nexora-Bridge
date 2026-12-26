@@ -123,6 +123,9 @@ pub fn run(
         router.set_controlled(link.controlled.load(Ordering::SeqCst), &mut |a| {
             perform(a, net, capture, link);
         });
+        if let Some(hotkeys) = link.hotkeys.take() {
+            router.set_hotkeys(hotkeys);
+        }
         router.set_locked(link.locked.load(Ordering::Relaxed));
         match link.take_switch() {
             Switch::ToPeer => router.switch_to_peer(&mut |a| perform(a, net, capture, link)),

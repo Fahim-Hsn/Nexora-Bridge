@@ -102,12 +102,31 @@ fn the_clipboard_follows_control() {
         wait_for("the Mac's text", || pc.all().len() == 3);
         assert_eq!(pc.all()[2], "from the Mac");
 
+        // Turned off and on again while running.
+        let set_limit = |limit| {
+            pc_link.clip_limit.get().unwrap().send(limit).unwrap();
+            mac_link.clip_limit.get().unwrap().send(limit).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        set_limit(0);
+        pc.copy("while turned off");
+        to_mac();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(mac.all().last().unwrap(), "from the Mac");
+        to_pc();
+        set_limit(limit);
+        to_mac();
+        wait_for("the text after turning it on", || {
+            mac.all().last().unwrap() == "while turned off"
+        });
+        to_pc();
+
         // Nothing new: nothing is sent, and nothing goes round in circles.
         for _ in 0..3 {
             to_mac();
             to_pc();
         }
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!((pc.all().len(), mac.all().len()), (3, 2));
+        assert_eq!((pc.all().len(), mac.all().len()), (4, 3));
     });
 }

@@ -105,6 +105,11 @@ impl Router {
         self.edge = edge;
     }
 
+    /// They count from the next key press on.
+    pub fn set_hotkeys(&mut self, hotkeys: Vec<Hotkey>) {
+        self.hotkeys = hotkeys;
+    }
+
     /// While locked, the cursor does not cross the edge.
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
@@ -586,7 +591,7 @@ mod tests {
     fn the_return_hotkey_can_be_changed() {
         let mut r = Rig::remote();
         let config = Config::parse("return_hotkeys = [\"Ctrl+F12\"]").unwrap();
-        r.router.hotkeys = config.return_hotkeys;
+        r.router.set_hotkeys(config.return_hotkeys);
         r.key(HID_LEFT_CTRL, true);
         r.key(0xE2, true);
         r.key(HID_HOME, true);

@@ -99,8 +99,9 @@ pub struct Context {
     pub device: Device,
     /// `link`, `peer`, `listen` or `idle`.
     pub mode: &'static str,
-    /// As the daemon runs; `config.set` changes the file and this, not the running daemon.
-    pub config: Mutex<Config>,
+    /// `config.set` and an edited config.toml change this and, except for the port, the running
+    /// daemon (see `reload`).
+    pub config: Arc<Mutex<Config>>,
     /// Where config.toml and layout.toml are written. `None`: nowhere, they cannot be set.
     pub dir: Option<PathBuf>,
     pub peers: Box<dyn Fn() -> Vec<PeerView> + Send + Sync>,
@@ -111,6 +112,8 @@ pub struct Context {
     pub pairing: Option<Arc<Pairing>>,
     /// Other mouse and keyboard sharing programs that run now. `None`: it cannot tell.
     pub other_kvm: Box<dyn Fn() -> Option<Vec<&'static str>> + Send + Sync>,
+    /// This computer is on a network that Windows calls public.
+    pub public_network: Box<dyn Fn() -> bool + Send + Sync>,
     pub diag: crate::diag::Diag,
     /// Set by `daemon.stop`; the daemon then ends as after Ctrl+C.
     pub stop: Arc<AtomicBool>,
@@ -402,7 +405,7 @@ fn call(
             if enabled && context.config().clipboard_limit == 0 {
                 return Err((
                     code::INVALID_CONFIG,
-                    "clipboard_mb: 0 turns the sync off; set it with config.set and restart".into(),
+                    "clipboard_mb: 0 turns the sync off; set it with config.set".into(),
                 ));
             }
             context.link.clip.set_paused(!enabled);
@@ -577,22 +580,15 @@ fn set_config(params: &Value, context: &Context) -> Answer {
     };
     crate::config::write_file(&dir.join(crate::config::FILE), &text)
         .map_err(|e| (code::IO, format!("{e:#}")))?;
-    let after = config.settings();
-    *context.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
-    // Until hot reload (v1.0) every change waits for a restart.
-    let changed: Vec<&str> = [
-        ("port", before.port != after.port),
-        (
-            "return_hotkeys",
-            before.return_hotkeys != after.return_hotkeys,
-        ),
-        ("clipboard_mb", before.clipboard_mb != after.clipboard_mb),
-        ("remap", before.remap != after.remap),
-    ]
-    .into_iter()
-    .filter_map(|(name, changed)| changed.then_some(name))
-    .collect();
-    Ok(json!({"ok": true, "restart_needed": changed}))
+    let restart: &[&str] = if config.port == before.port {
+        &[]
+    } else {
+        &["port"]
+    };
+    let mut current = context.config.lock().unwrap_or_else(|e| e.into_inner());
+    crate::reload::apply(&context.link, &current, &config);
+    *current = config;
+    Ok(json!({"ok": true, "restart_needed": restart}))
 }
 
 fn invalid_config(field: &str, message: String) -> (i64, String) {

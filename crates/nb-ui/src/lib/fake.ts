@@ -187,7 +187,7 @@ export function fakeTransport(): Transport {
         (k) => JSON.stringify((p as any)[k]) !== JSON.stringify((config as any)[k]),
       );
       config = { ...config, ...p };
-      return { ok: true, restart_needed: changed };
+      return { ok: true, restart_needed: changed.filter((k) => k === "port") };
     },
     "diag.run": () => {
       diag();
