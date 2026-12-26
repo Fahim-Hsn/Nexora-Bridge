@@ -21,9 +21,12 @@ Install it on both computers, in the same version. Both must be on the same netw
 2. Allow the administrator prompt. The installer copies the program to Program Files, starts the bridge whenever you sign in, and lets the other computer through the firewall on **private** networks.
 3. Windows treats many home networks as public. Check **Settings → Network & internet → your connection** and choose **Private network** at home.
 
-### macOS
+### macOS 12 or later
 
-Not written yet.
+1. Open `Nexora Bridge_1.0.0_aarch64.dmg` (Apple silicon) or `_x64.dmg` (Intel) and drag **Nexora Bridge** to Applications.
+2. The app is not signed yet, so macOS refuses it the first time: right-click it, choose **Open**, then **Open** again. On a recent macOS, go to **System Settings → Privacy & Security** and press **Open Anyway** instead.
+3. Open it. It starts the bridge and from then on starts it whenever you log in.
+4. macOS asks for **Accessibility** for `nexora-bridge-daemon`. Turn it on in **System Settings → Privacy & Security → Accessibility**; the window shows the steps and goes on by itself. After each update, remove the old entry and allow it again (this stops once the app is signed).
 
 ## Use
 
@@ -44,9 +47,10 @@ The **Health** page checks the usual causes and can export a support bundle. It 
 | It worked before an update | Update both computers; different versions may not connect |
 | The cursor does not cross | On the Layout page the two edges must touch where you cross |
 | The mouse jumps or gets stuck at the edge | Quit Barrier, Synergy, Input Leap or Deskflow |
+| The Mac window says "One permission first" | Turn on `nexora-bridge-daemon` under Privacy & Security → Accessibility |
 | The bridge is not running | Press **Start** in the window; if it stops again, the log says why: `%APPDATA%\NexoraBridge\logs` on Windows, `~/Library/Application Support/NexoraBridge/logs` on the Mac |
 
-To remove it from Windows, use **Settings → Apps**. That also removes the autostart and the firewall rule.
+To remove it from Windows, use **Settings → Apps**. That also removes the autostart and the firewall rule. On the Mac, see [packaging/macos/README.md](packaging/macos/README.md#removing-it).
 
 ## Build
 

@@ -81,7 +81,7 @@ No params. Result:
 - `other_kvm`: other mouse and keyboard sharing programs running on this computer, such as `["Barrier"]`; empty when there is none or the computer cannot tell.
 - `since_ms`: time in the current state. `rtt_us`: last round trip, only where this side pings (`outgoing`), else `null`.
 - `controlled`: the other computer controls this one right now.
-- `input.permission`: `"granted"`, `"missing"` (macOS without Accessibility or Input Monitoring) or `"n/a"`.
+- `input.permission`: `"granted"`, `"missing"` (macOS without Accessibility or Input Monitoring) or `"n/a"`. On macOS a daemon started without Accessibility waits for it with the UI served (mode `link`, no sessions yet) and reports `"missing"` until it is granted, then starts by itself.
 
 ### status.subscribe
 
