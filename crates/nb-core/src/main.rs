@@ -13,7 +13,7 @@ use anyhow::Context;
 use args::Mode;
 use nb_core::config::Config;
 use nb_core::held::Held;
-use nb_core::layout::{Edge, Layout, Side};
+use nb_core::layout::Layout;
 use nb_core::pairing::{self, Pairing};
 use nb_core::peers::{self, Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
@@ -97,6 +97,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             });
             let _power = watch_power(receiver.link());
             watch_permission(receiver.link());
+            keep_layout(receiver.link());
             // On loopback anyone on this computer could connect; tools need no clipboard.
             if !dry_run && allow != Allow::Loopback {
                 sync_clipboard(&config, &receiver.link(), None, net.clipboard());
@@ -110,7 +111,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
                 .peer
                 .as_ref()
                 .and_then(|_| announce(&identity, config.port));
-            let link = Arc::new(Link::default());
+            let link = Arc::new(Link::new(layout()));
             let _ui = serve_ui(
                 &identity,
                 "peer",
@@ -121,6 +122,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             );
             let _power = watch_power(link.clone());
             watch_permission(link.clone());
+            keep_layout(link.clone());
             control(&identity, &target, discovery, config, None, &link, &stop)?
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
@@ -171,6 +173,7 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     );
     let _power = watch_power(link.clone());
     watch_permission(link.clone());
+    keep_layout(link.clone());
     let clips = net.clipboard();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
@@ -203,7 +206,7 @@ fn idle(
         identity,
         "idle",
         config,
-        Arc::default(),
+        Arc::new(Link::new(layout())),
         discovery.clone(),
         None,
     );
@@ -222,18 +225,43 @@ fn idle(
     Some((ui, discovery))
 }
 
-/// Where the other computer is, from layout.toml; read once, when the daemon starts.
-fn peer_side() -> Side {
-    static SIDE: std::sync::OnceLock<Side> = std::sync::OnceLock::new();
-    *SIDE.get_or_init(|| {
-        let layout = nb_core::config::dir().map_or(Ok(Layout::default()), |dir| Layout::load(&dir));
-        layout
-            .inspect_err(|e| {
-                tracing::warn!("{e:#}; the other computer is taken to be on the default side")
-            })
-            .unwrap_or_default()
-            .peer_side
-    })
+/// Where the other computer is, from layout.toml.
+fn layout() -> Layout {
+    nb_core::config::dir()
+        .map_or(Ok(Layout::default()), |dir| Layout::load(&dir))
+        .inspect_err(|e| {
+            tracing::warn!("{e:#}; the other computer is taken to be on the default side")
+        })
+        .unwrap_or_default()
+}
+
+/// How often to look whether the other computer has changed the layout.
+const LAYOUT_LOOK: Duration = Duration::from_millis(500);
+
+/// Write a layout that came from the other computer to layout.toml. On a thread of its own:
+/// disk I/O stays off the input path.
+fn keep_layout(link: Arc<Link>) {
+    let Some(dir) = nb_core::config::dir() else {
+        return;
+    };
+    let mut saved = link.layout.get();
+    let keep = move || loop {
+        std::thread::sleep(LAYOUT_LOOK);
+        let now = link.layout.get();
+        if now == saved {
+            continue;
+        }
+        saved = now;
+        if let Err(e) = now.save(&dir) {
+            tracing::warn!("the layout is forgotten when the daemon ends: {e:#}");
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("layout-keeper".into())
+        .spawn(keep)
+    {
+        tracing::warn!("a layout from the other computer is not saved: {e}");
+    }
 }
 
 /// Stops the UI server when dropped.
@@ -322,7 +350,6 @@ fn serve_ui(
         },
         mode,
         config: Mutex::new(config.clone()),
-        peer_side: Mutex::new(peer_side()),
         dir: nb_core::config::dir(),
         peers: Box::new(peers),
         displays: Box::new(|| platform::Screens.displays()),
@@ -446,7 +473,7 @@ fn listen(
             injector,
             platform::Screens,
             held,
-            peer_side(),
+            layout(),
             config.remap.clone(),
         ),
     ))
@@ -467,8 +494,8 @@ fn control(
     if target.peer.is_some() {
         sync_clipboard(&config, link, net.clipboard(), incoming);
     }
-    let edge = Edge::of(&platform::Screens.displays(), peer_side());
-    let mut router = Router::new(edge, config.return_hotkeys);
+    // `sender::run` sets the edge from the layout in `link`.
+    let mut router = Router::new(None, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;
     tracing::info!(
@@ -481,7 +508,15 @@ fn control(
         if let Some(peer) = &target.peer {
             s.spawn(|| remember(peer.clone(), &remote, stop));
         }
-        let result = sender::run(&mut net, &*capture, &rx, &mut router, link, stop);
+        let result = sender::run(
+            &mut net,
+            &*capture,
+            &platform::Screens,
+            &rx,
+            &mut router,
+            link,
+            stop,
+        );
         // Ends `remember` too.
         stop.store(true, Ordering::Relaxed);
         result

@@ -4,7 +4,7 @@
   import RestartButton from "../components/RestartButton.svelte";
   import StateDot from "../components/StateDot.svelte";
   import { live } from "../lib/state.svelte";
-  import { describe, type Direction } from "../lib/ipc";
+  import { describe, type Direction, type Side } from "../lib/ipc";
 
   let { go }: { go: (page: "devices" | "diag") => void } = $props();
 
@@ -12,8 +12,9 @@
   let error = $state("");
 
   const s = $derived(live.status);
-  // The other computer is drawn on the side it really is on.
-  let peerSide = $state<"left" | "right">("right");
+  // The other computer is drawn on the left if it is there, otherwise on the right: the bridge
+  // only spans sideways.
+  let peerSide = $state<Side>("right");
   $effect(() => {
     live.daemon?.call("layout.get").then((l) => (peerSide = l.peer_side), () => {});
   });
@@ -24,7 +25,7 @@
   const flow = $derived.by(() => {
     if (!live.flow) return null;
     const towardsPeer = live.flow === "out";
-    return (peerSide === "right") === towardsPeer ? "ltr" : "rtl";
+    return (peerSide !== "left") === towardsPeer ? "ltr" : "rtl";
   });
 
   const headline = $derived.by(() => {
@@ -73,8 +74,8 @@
   </div>
   <BridgeView
     link={live.link}
-    left={peerSide === "right" ? me : (them ?? me)}
-    right={peerSide === "right" ? them : me}
+    left={peerSide !== "left" ? me : (them ?? me)}
+    right={peerSide !== "left" ? them : me}
     {flow}
     rate={live.rate} />
 </section>

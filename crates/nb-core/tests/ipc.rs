@@ -65,7 +65,7 @@ fn daemon() -> Daemon {
 /// With pairing on loopback: this daemon's port and the other's. Also gives its device ID.
 fn daemon_pairing(ports: Option<(u16, u16)>) -> (Daemon, String) {
     let endpoint = endpoint();
-    let link = Arc::new(Link::default());
+    let link = Arc::new(Link::new(Side::Left));
     let dir = std::env::temp_dir().join(unique());
     std::fs::create_dir_all(&dir).unwrap();
     let identity = Arc::new(Identity::ephemeral().unwrap());
@@ -110,7 +110,6 @@ fn context(
         },
         mode,
         config: Mutex::new(Config::default()),
-        peer_side: Mutex::new(Side::Left),
         dir: Some(dir.to_path_buf()),
         peers: Box::new(|| {
             vec![PeerView {
@@ -382,24 +381,40 @@ fn config_set_checks_everything_then_writes() {
 }
 
 #[test]
-fn layout_set_saves_the_side() {
+fn layout_set_saves_and_applies_the_place() {
     let d = daemon();
     let mut ui = Client::connect(&d.endpoint).unwrap();
 
-    let answer = ui
-        .call("layout.set", json!({"peer_side": "above"}))
-        .unwrap();
-    assert_eq!(error_code(&answer), code::INVALID_PARAMS);
+    for wrong in [
+        json!({"peer_side": "above"}),
+        json!({"shift": 10}),
+        json!({"peer_side": "top", "shift": 901}),
+        json!({"peer_side": "top", "shift": 0.5}),
+    ] {
+        let answer = ui.call("layout.set", wrong).unwrap();
+        assert_eq!(error_code(&answer), code::INVALID_PARAMS);
+    }
+    assert_eq!(d.link.layout.get(), Side::Left.into());
 
     let answer = result(
-        ui.call("layout.set", json!({"peer_side": "right"}))
+        ui.call("layout.set", json!({"peer_side": "top", "shift": -250}))
             .unwrap(),
     );
-    assert_eq!(answer, json!({"ok": true, "restart_needed": true}));
+    assert_eq!(answer, json!({"ok": true, "restart_needed": false}));
     let saved = nb_core::layout::Layout::load(&d.dir).unwrap();
-    assert_eq!(saved.peer_side, Side::Right);
+    assert_eq!(
+        (saved.peer_side, saved.shift, saved.rev),
+        (Side::Top, -250, 1)
+    );
+    assert_eq!(d.link.layout.get(), saved, "the daemon follows at once");
     let layout = result(ui.call("layout.get", Value::Null).unwrap());
-    assert_eq!(layout["peer_side"], "right");
+    assert_eq!(layout["peer_side"], "top");
+    assert_eq!(layout["shift"], -250);
+    // Without a shift the edges line up.
+    ui.call("layout.set", json!({"peer_side": "right"}))
+        .unwrap();
+    let layout = result(ui.call("layout.get", Value::Null).unwrap());
+    assert_eq!(layout["shift"], 0);
 }
 
 #[test]
@@ -546,7 +561,7 @@ fn connected_uis_carry_on_when_an_idle_daemon_starts_linking() {
     assert_eq!(ui.wait_for("status").unwrap()["params"]["mode"], "idle");
 
     // Paired: the daemon goes on with a new link and context, on the same connection.
-    let link = Arc::new(Link::default());
+    let link = Arc::new(Link::new(Side::Left));
     let _session = Session::new("outgoing", Instant::now()).shown_in(link.outgoing.clone());
     d.current.replace(context(link, "link", &d.dir, None));
     let status = ui.wait_for("status").unwrap();
