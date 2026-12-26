@@ -231,3 +231,21 @@ fn format(name: &str) -> u32 {
 fn last_error(what: &str) -> PlatformError {
     PlatformError::Os(format!("{what}: {}", std::io::Error::last_os_error()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "writes the real clipboard; copy an image first, then run by hand"]
+    fn the_copied_image_round_trips() {
+        let mut clipboard = WinClipboard::new();
+        let png = clipboard.read_png().unwrap().expect("copy an image first");
+        let before = clipboard.change_count();
+        clipboard.write_png(&png).unwrap();
+        assert_ne!(clipboard.change_count(), before);
+        // SAFETY: no preconditions.
+        assert_ne!(unsafe { IsClipboardFormatAvailable(BITMAP) }, 0);
+        assert_eq!(clipboard.read_png().unwrap(), Some(png));
+    }
+}
