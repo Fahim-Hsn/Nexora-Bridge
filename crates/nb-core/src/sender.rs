@@ -14,6 +14,7 @@ use crate::clipboard::Leaving;
 use crate::layout::NORM_MAX;
 use crate::router::{Action, ReturnReason, Router};
 use crate::session::Session;
+use crate::status::Direction;
 use crate::{Link, Seen, HEARTBEAT, PEER_TIMEOUT};
 
 /// Time between pings until the peer answers.
@@ -32,10 +33,14 @@ pub fn run(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let start = Instant::now();
-    let heartbeat = Heartbeat::spawn(net.replies(Duration::from_millis(250))?, start);
+    let heartbeat = Heartbeat::spawn(
+        net.replies(Duration::from_millis(250))?,
+        start,
+        link.outgoing.clone(),
+    );
     let mut next_ping = start;
     let mut was_alive = false;
-    let mut session = Session::new("outgoing", start);
+    let mut session = Session::new("outgoing", start).shown_in(link.outgoing.clone());
     let mut dialed = Seen::new(&link.peer_dialed);
     let mut suspends = Seen::new(&link.suspends);
     let mut resumes = Seen::new(&link.resumes);
@@ -174,7 +179,8 @@ struct Shared {
 }
 
 impl Heartbeat {
-    fn spawn(replies: Replies, start: Instant) -> Self {
+    /// Round trips also go to `shown`, for the UI.
+    fn spawn(replies: Replies, start: Instant, shown: Arc<Direction>) -> Self {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         std::thread::spawn(move || {
@@ -183,7 +189,9 @@ impl Heartbeat {
                 match replies.recv() {
                     Some(Msg::Pong { t }) => {
                         let now = start.elapsed().as_micros() as u64;
-                        s.rtt.store(now.saturating_sub(t), Ordering::Relaxed);
+                        let rtt = now.saturating_sub(t);
+                        s.rtt.store(rtt, Ordering::Relaxed);
+                        shown.set_rtt_us(rtt.max(1));
                         s.last_pong.store(now.max(1), Ordering::Relaxed);
                     }
                     Some(Msg::Enter { y, seq, .. }) => {

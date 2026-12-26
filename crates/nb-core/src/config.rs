@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DIR: &str = "NexoraBridge";
 const FILE: &str = "config.toml";
@@ -49,6 +49,16 @@ impl Default for Config {
 }
 
 const MB: usize = 1024 * 1024;
+
+/// Every setting by name, the way `config.toml` and the UI write them (docs/IPC.md,
+/// `config.get`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub port: u16,
+    pub return_hotkeys: Vec<String>,
+    pub clipboard_mb: u16,
+    pub remap: BTreeMap<String, String>,
+}
 
 /// The file as written, before names are looked up.
 #[derive(Deserialize)]
@@ -107,6 +117,21 @@ impl Config {
         }
         Ok(config)
     }
+
+    /// The settings by name; [`Config::parse`] reads them back unchanged.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            port: self.port,
+            return_hotkeys: self.return_hotkeys.iter().map(Hotkey::to_text).collect(),
+            clipboard_mb: (self.clipboard_limit / MB) as u16,
+            remap: self
+                .remap
+                .0
+                .iter()
+                .map(|(from, to)| (key_name(*from), key_name(*to)))
+                .collect(),
+        }
+    }
 }
 
 /// Where the file belongs on this OS.
@@ -150,6 +175,16 @@ impl Modifier {
         })
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ctrl => "Ctrl",
+            Self::Shift => "Shift",
+            Self::Alt => "Alt",
+            Self::Super if cfg!(target_os = "macos") => "Cmd",
+            Self::Super => "Win",
+        }
+    }
+
     /// HID codes of the left and the right key.
     fn keys(self) -> [u16; 2] {
         let left = match self {
@@ -187,6 +222,14 @@ impl Hotkey {
         Ok(Self { modifiers, key })
     }
 
+    /// The way it is written, such as "Ctrl+Alt+Home".
+    pub fn to_text(&self) -> String {
+        let mut parts: Vec<&str> = self.modifiers.iter().map(|m| m.name()).collect();
+        let key = key_name(self.key);
+        parts.push(&key);
+        parts.join("+")
+    }
+
     /// Does pressing `hid` complete the hotkey? `is_held` tells which other keys are down.
     pub fn is_completed_by(&self, hid: u16, is_held: impl Fn(u16) -> bool) -> bool {
         hid == self.key
@@ -218,6 +261,60 @@ impl Remap {
 }
 
 /// HID code of a key name. Upper and lower case are the same.
+/// Key names other than letters, digits and F keys, in the spelling that is written back.
+const NAMES: [&str; 28] = [
+    "Enter",
+    "Esc",
+    "Backspace",
+    "Tab",
+    "Space",
+    "CapsLock",
+    "PrintScreen",
+    "ScrollLock",
+    "Pause",
+    "Insert",
+    "Home",
+    "PageUp",
+    "Delete",
+    "End",
+    "PageDown",
+    "Right",
+    "Left",
+    "Down",
+    "Up",
+    "Menu",
+    "LeftCtrl",
+    "LeftShift",
+    "LeftAlt",
+    if cfg!(target_os = "macos") {
+        "LeftCmd"
+    } else {
+        "LeftWin"
+    },
+    "RightCtrl",
+    "RightShift",
+    "RightAlt",
+    if cfg!(target_os = "macos") {
+        "RightCmd"
+    } else {
+        "RightWin"
+    },
+];
+
+/// The name of a HID code that [`key`] accepts. Every code that `key` returns has one.
+fn key_name(hid: u16) -> String {
+    let letters = ('A'..='Z').map(String::from);
+    let digits = ('0'..='9').map(String::from);
+    let f_keys = (1..=20).map(|n| format!("F{n}"));
+    let names = NAMES.iter().map(|n| n.to_string());
+    letters
+        .chain(digits)
+        .chain(f_keys)
+        .chain(names)
+        .find(|name| lookup(&name.to_ascii_lowercase()) == Some(hid))
+        .unwrap_or_else(|| format!("{hid:#04x}"))
+}
+
 fn key(name: &str) -> anyhow::Result<u16> {
     lookup(&name.to_ascii_lowercase()).with_context(|| format!("unknown key {name:?}"))
 }
@@ -278,6 +375,38 @@ mod tests {
 
     fn error(text: &str) -> String {
         format!("{:#}", Config::parse(text).unwrap_err())
+    }
+
+    #[test]
+    fn settings_by_name_read_back_unchanged() {
+        let custom = r#"
+            port = 5000
+            return_hotkeys = ["Shift+Win+F13", "Ctrl+Alt+PageDown"]
+            clipboard_mb = 0
+            [remap]
+            LeftAlt = "RightCmd"
+            Q = "0"
+        "#;
+        for config in [Config::default(), Config::parse(custom).unwrap()] {
+            let text = toml::to_string(&config.settings()).unwrap();
+            assert_eq!(Config::parse(&text).unwrap(), config, "{text}");
+        }
+        let defaults = Config::default().settings();
+        assert_eq!(defaults.return_hotkeys, ["Ctrl+Alt+Home", "Ctrl+Alt+Esc"]);
+        assert_eq!(defaults.clipboard_mb, 50);
+    }
+
+    #[test]
+    fn every_key_has_a_name() {
+        for hid in 0..=0xFFu16 {
+            let name = key_name(hid);
+            if let Ok(back) = key(&name) {
+                assert_eq!(back, hid, "{name}");
+            }
+        }
+        for name in NAMES {
+            assert_eq!(key_name(key(name).unwrap()), name);
+        }
     }
 
     #[test]

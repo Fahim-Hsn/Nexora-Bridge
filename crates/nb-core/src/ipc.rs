@@ -1,0 +1,608 @@
+//! The local socket the UI talks to (docs/IPC.md): JSON-RPC 2.0, one object per line.
+//!
+//! It runs on threads of its own, one per connection, and only reads what the input threads
+//! publish with atomic stores ([`crate::status`]), so nothing on the input path waits for it.
+
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{bounded, Sender, TrySendError};
+use interprocess::local_socket::prelude::*;
+use interprocess::local_socket::{
+    GenericFilePath, GenericNamespaced, Listener, ListenerNonblockingMode, ListenerOptions, Name,
+    Stream,
+};
+use nb_platform::Display;
+use serde_json::{json, Value};
+
+use crate::config::Config;
+use crate::layout::Side;
+use crate::status::{state_name, uptime_ms, DirectionView};
+use crate::Link;
+
+/// Raised by a change that breaks a UI built against an older docs/IPC.md.
+pub const IPC_VERSION: u32 = 1;
+/// The longest line either side may send.
+pub const MAX_LINE: usize = 1 << 20;
+/// Name of the pipe on Windows, `\\.\pipe\nexora-bridge`.
+const PIPE: &str = "nexora-bridge";
+/// Name of the socket file elsewhere, next to config.toml.
+const SOCKET: &str = "nb.sock";
+/// How often a subscription looks for changes.
+const LOOK: Duration = Duration::from_millis(100);
+/// Round trips are pushed at most this often.
+const RTT_EVERY: Duration = Duration::from_millis(500);
+/// Lines waiting for a slow UI. A UI that falls this far behind is cut off.
+const QUEUE: usize = 256;
+
+/// Error codes of docs/IPC.md.
+pub mod code {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const BUSY: i64 = 1;
+    pub const NOT_PAIRED: i64 = 2;
+    pub const PEER_UNREACHABLE: i64 = 3;
+    pub const TIMED_OUT: i64 = 4;
+    pub const REFUSED: i64 = 5;
+    pub const INVALID_CONFIG: i64 = 6;
+    pub const IO: i64 = 7;
+    pub const UNSUPPORTED: i64 = 8;
+}
+
+/// This computer, as the UI shows it.
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+}
+
+/// A paired computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerView {
+    pub id: String,
+    pub name: Option<String>,
+    pub os: Option<String>,
+    pub addr: Option<IpAddr>,
+    /// Seen on the LAN through mDNS right now.
+    pub found: bool,
+}
+
+/// What the server answers from. The closures ask the parts of the daemon that are not
+/// shared otherwise.
+pub struct Context {
+    pub link: Arc<Link>,
+    pub device: Device,
+    /// `link`, `peer`, `listen` or `idle`.
+    pub mode: &'static str,
+    pub config: Config,
+    pub peer_side: Side,
+    pub peers: Box<dyn Fn() -> Vec<PeerView> + Send + Sync>,
+    pub displays: Box<dyn Fn() -> Vec<Display> + Send + Sync>,
+}
+
+/// Where the daemon listens: the pipe name on Windows, the socket path elsewhere.
+pub fn endpoint() -> Option<String> {
+    if cfg!(windows) {
+        Some(PIPE.into())
+    } else {
+        let path: PathBuf = crate::config::dir()?.join(SOCKET);
+        Some(path.to_string_lossy().into_owned())
+    }
+}
+
+fn name(endpoint: &str) -> io::Result<Name<'_>> {
+    if cfg!(windows) {
+        endpoint.to_ns_name::<GenericNamespaced>()
+    } else {
+        endpoint.to_fs_name::<GenericFilePath>()
+    }
+}
+
+/// Connect as a client, as the UI does.
+pub fn connect(endpoint: &str) -> io::Result<Stream> {
+    Stream::connect(name(endpoint)?)
+}
+
+/// Listen at `endpoint`. Only the user running the daemon may connect: on Windows the pipe
+/// gets a security descriptor for its owner; on macOS the socket lives in a folder of the user
+/// (`~/Library/Application Support`), which others cannot enter.
+pub fn bind(endpoint: &str) -> io::Result<Listener> {
+    if !cfg!(windows) {
+        if let Some(dir) = std::path::Path::new(endpoint).parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    match options(endpoint)?.create_sync() {
+        // A socket file left behind by a daemon that crashed: nobody answers on it.
+        Err(e) if e.kind() == ErrorKind::AddrInUse && !cfg!(windows) => {
+            if connect(endpoint).is_ok() {
+                return Err(io::Error::new(
+                    ErrorKind::AddrInUse,
+                    "another daemon serves the UI already",
+                ));
+            }
+            std::fs::remove_file(endpoint)?;
+            options(endpoint)?.create_sync()
+        }
+        result => result,
+    }
+}
+
+fn options(endpoint: &str) -> io::Result<ListenerOptions<'_>> {
+    let options = ListenerOptions::new()
+        .name(name(endpoint)?)
+        .nonblocking(ListenerNonblockingMode::Accept);
+    owner_only(options)
+}
+
+#[cfg(windows)]
+fn owner_only(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    // Full access for the pipe's owner (the user who started the daemon) and for SYSTEM; the
+    // default would let every user open it for reading.
+    let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)")
+        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+    Ok(options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?))
+}
+
+#[cfg(not(windows))]
+fn owner_only(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
+    Ok(options)
+}
+
+/// Serve connections on a thread of its own until `stop` is set.
+pub fn serve(listener: Listener, context: Arc<Context>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ipc".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok(stream) => {
+                        let context = context.clone();
+                        let stop = stop.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("ipc-client".into())
+                            .spawn(move || connection(stream, &context, &stop));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(LOOK);
+                    }
+                    Err(e) => {
+                        tracing::warn!("the UI cannot connect: {e}");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        })
+        .expect("could not start the IPC thread")
+}
+
+/// One UI. Requests are answered in order; notifications go out between the answers.
+fn connection(stream: Stream, context: &Context, stop: &AtomicBool) {
+    let stream = Shared(Arc::new(stream));
+    let mut send = stream.clone();
+    let (out, lines) = bounded::<String>(QUEUE);
+    let writer = std::thread::spawn(move || {
+        for mut line in lines {
+            line.push('\n');
+            if send.write_all(line.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    let subscribed = Arc::new(AtomicBool::new(false));
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        line.clear();
+        match read_line(&mut reader, &mut line) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => break,
+        }
+        let (answer, close) = handle(&line, context, &subscribed, &out);
+        if let Some(answer) = answer {
+            if !push(&out, answer) {
+                break;
+            }
+        }
+        if close {
+            break;
+        }
+    }
+    subscribed.store(false, Ordering::Relaxed);
+    drop(out);
+    let _ = writer.join();
+}
+
+/// One stream, read on one thread and written on another: `&Stream` does both.
+#[derive(Clone)]
+pub struct Shared(Arc<Stream>);
+
+impl Read for Shared {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// One line without its `\n`. `Ok(false)` at the end of the stream. A line over
+/// [`MAX_LINE`] is an error.
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    let read = reader
+        .by_ref()
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', line)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    } else if line.len() > MAX_LINE {
+        return Err(io::Error::new(ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(true)
+}
+
+/// `false` if the UI is gone or too slow to keep up.
+fn push(out: &Sender<String>, message: Value) -> bool {
+    match out.try_send(message.to_string()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!("the UI does not read its messages; closing its connection");
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// The answer to one line, if it needs one, and whether to close the connection after it.
+fn handle(
+    line: &[u8],
+    context: &Context,
+    subscribed: &Arc<AtomicBool>,
+    out: &Sender<String>,
+) -> (Option<Value>, bool) {
+    let request: Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(e) => {
+            let answer = error(Value::Null, code::PARSE_ERROR, &e.to_string());
+            return (Some(answer), true);
+        }
+    };
+    let id = request.get("id").cloned();
+    let method = request.get("method").and_then(Value::as_str);
+    let (Some(method), Some("2.0")) = (method, request.get("jsonrpc").and_then(Value::as_str))
+    else {
+        let answer = error(
+            id.unwrap_or(Value::Null),
+            code::INVALID_REQUEST,
+            "not a JSON-RPC 2.0 request",
+        );
+        return (Some(answer), false);
+    };
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let result = call(method, &params, context, subscribed, out);
+    // A request without an id is a notification: no answer, not even an error.
+    let answer = id.map(|id| match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => error(id, code, &message),
+    });
+    (answer, false)
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+type Answer = Result<Value, (i64, String)>;
+
+fn call(
+    method: &str,
+    _params: &Value,
+    context: &Context,
+    subscribed: &Arc<AtomicBool>,
+    out: &Sender<String>,
+) -> Answer {
+    match method {
+        "status.get" => Ok(status(context)),
+        "status.subscribe" => {
+            if !subscribed.swap(true, Ordering::Relaxed) {
+                // The first `status` goes out after this answer: the pusher waits for its turn
+                // on the same queue.
+                let (subscribed, out) = (subscribed.clone(), out.clone());
+                let context = context.snapshot();
+                std::thread::spawn(move || push_status(&context, &subscribed, &out));
+            }
+            Ok(json!({"subscribed": true}))
+        }
+        "status.unsubscribe" => {
+            subscribed.store(false, Ordering::Relaxed);
+            Ok(json!({"subscribed": false}))
+        }
+        "peers.list" => Ok(json!({"peers": peers(context)})),
+        "layout.get" => Ok(layout(context)),
+        "config.get" => {
+            serde_json::to_value(context.config.settings()).map_err(|e| (code::IO, e.to_string()))
+        }
+        "peers.discover" | "peers.pair" | "peers.confirm" | "peers.cancel" | "peers.remove"
+        | "layout.set" | "config.set" | "diag.run" | "diag.export" | "control.switch"
+        | "control.lock" => Err((
+            code::UNSUPPORTED,
+            format!("{method} is not in this build yet"),
+        )),
+        _ => Err((code::METHOD_NOT_FOUND, format!("unknown method {method}"))),
+    }
+}
+
+impl Context {
+    /// What a subscription thread needs: the status parts only.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            link: self.link.clone(),
+            status: status(self),
+        }
+    }
+}
+
+/// The part of the status that a subscription recomputes; the rest is copied once.
+struct Snapshot {
+    link: Arc<Link>,
+    status: Value,
+}
+
+/// Pushes `status` on changes and `rtt` for new round trips until `subscribed` is cleared or
+/// the connection closes.
+fn push_status(snapshot: &Snapshot, subscribed: &AtomicBool, out: &Sender<String>) {
+    let mut last: Option<Value> = None;
+    let mut rtt_samples = snapshot.link.outgoing.read().map(|v| v.rtt_samples);
+    let mut rtt_pushed: Option<Instant> = None;
+    while subscribed.load(Ordering::Relaxed) {
+        let mut now = snapshot.status.clone();
+        refresh(&mut now, &snapshot.link);
+        if last.as_ref().map(steady) != Some(steady(&now)) {
+            if !push(
+                out,
+                json!({"jsonrpc": "2.0", "method": "status", "params": now}),
+            ) {
+                return;
+            }
+            last = Some(now);
+        }
+        if let Some(view) = snapshot.link.outgoing.read() {
+            let due = rtt_pushed.is_none_or(|t| t.elapsed() >= RTT_EVERY);
+            if due && Some(view.rtt_samples) != rtt_samples {
+                if let Some(rtt_us) = view.rtt_us {
+                    let params = json!({"t_ms": uptime_ms(), "rtt_us": rtt_us});
+                    if !push(
+                        out,
+                        json!({"jsonrpc": "2.0", "method": "rtt", "params": params}),
+                    ) {
+                        return;
+                    }
+                    rtt_pushed = Some(Instant::now());
+                }
+                rtt_samples = Some(view.rtt_samples);
+            }
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
+/// The status without the fields that change all the time.
+fn steady(status: &Value) -> Value {
+    let mut status = status.clone();
+    for dir in ["outgoing", "incoming"] {
+        if let Some(d) = status.get_mut(dir).and_then(Value::as_object_mut) {
+            d.remove("since_ms");
+            d.remove("rtt_us");
+        }
+    }
+    if let Some(input) = status.get_mut("input").and_then(Value::as_object_mut) {
+        input.remove("last_event_ms");
+    }
+    status
+}
+
+fn status(context: &Context) -> Value {
+    let peer = peers(context).into_iter().next();
+    let mut status = json!({
+        "ipc_version": IPC_VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
+        "device": {"id": context.device.id, "name": context.device.name, "os": context.device.os},
+        "mode": context.mode,
+        "peer": peer,
+        "clipboard": {
+            "enabled": context.config.clipboard_limit > 0,
+            "limit_mb": context.config.settings().clipboard_mb,
+        },
+    });
+    refresh(&mut status, &context.link);
+    status
+}
+
+/// The fields that the input threads keep changing.
+fn refresh(status: &mut Value, link: &Link) {
+    let now = uptime_ms();
+    let direction = |view: Option<DirectionView>| match view {
+        Some(v) => json!({
+            "state": state_name(v.state),
+            "since_ms": now.saturating_sub(v.since_ms),
+            "rtt_us": v.rtt_us,
+        }),
+        None => Value::Null,
+    };
+    status["outgoing"] = direction(link.outgoing.read());
+    // Only the controlling side pings, so the incoming direction has no round trip.
+    status["incoming"] = match direction(link.incoming.read()) {
+        Value::Object(mut d) => {
+            d.insert("rtt_us".into(), Value::Null);
+            Value::Object(d)
+        }
+        other => other,
+    };
+    status["controlled"] = json!(link.controlled.load(Ordering::Relaxed));
+    let permission = if !cfg!(target_os = "macos") {
+        "n/a"
+    } else if link.permission_lost.load(Ordering::Relaxed) > 0 {
+        "missing"
+    } else {
+        "granted"
+    };
+    status["input"] = json!({
+        "capture": link.outgoing.read().is_some(),
+        "last_event_ms": Value::Null,
+        "permission": permission,
+    });
+}
+
+fn peers(context: &Context) -> Vec<Value> {
+    (context.peers)()
+        .into_iter()
+        .map(|p| json!({"id": p.id, "name": p.name, "os": p.os, "addr": p.addr, "found": p.found}))
+        .collect()
+}
+
+fn layout(context: &Context) -> Value {
+    let displays: Vec<Value> = (context.displays)()
+        .iter()
+        .map(|d| {
+            json!({
+                "x": d.x, "y": d.y, "w": d.w, "h": d.h,
+                "scale": f64::from(d.scale_milli) / 1000.0,
+                "primary": d.x == 0 && d.y == 0,
+            })
+        })
+        .collect();
+    let side = match context.peer_side {
+        Side::Left => "left",
+        Side::Right => "right",
+    };
+    // The other computer does not report its displays yet.
+    json!({"peer_side": side, "local": displays, "peer": []})
+}
+
+/// A blocking test client, also usable by tools.
+pub struct Client {
+    reader: BufReader<Shared>,
+    send: Shared,
+    next_id: u64,
+    /// Notifications that arrived while waiting for an answer.
+    pub notifications: Vec<Value>,
+}
+
+impl Client {
+    pub fn connect(endpoint: &str) -> io::Result<Self> {
+        let stream = Shared(Arc::new(connect(endpoint)?));
+        Ok(Self {
+            reader: BufReader::new(stream.clone()),
+            send: stream,
+            next_id: 1,
+            notifications: Vec::new(),
+        })
+    }
+
+    /// Send a raw line, for tests of broken input.
+    pub fn send_line(&mut self, line: &str) -> io::Result<()> {
+        self.send.write_all(format!("{line}\n").as_bytes())
+    }
+
+    /// The next line from the daemon, `None` at the end of the stream.
+    pub fn read(&mut self) -> io::Result<Option<Value>> {
+        let mut line = Vec::new();
+        if !read_line(&mut self.reader, &mut line)? {
+            return Ok(None);
+        }
+        serde_json::from_slice(&line)
+            .map(Some)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Call `method` and wait for its answer: the whole response object.
+    pub fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send_line(&request.to_string())?;
+        loop {
+            let message = self
+                .read()?
+                .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "daemon closed"))?;
+            if message.get("id") == Some(&json!(id)) {
+                return Ok(message);
+            }
+            self.notifications.push(message);
+        }
+    }
+
+    /// The next notification named `method`, waiting for it if needed.
+    pub fn wait_for(&mut self, method: &str) -> io::Result<Value> {
+        if let Some(i) = self
+            .notifications
+            .iter()
+            .position(|n| n["method"] == method)
+        {
+            return Ok(self.notifications.remove(i));
+        }
+        loop {
+            let message = self
+                .read()?
+                .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "daemon closed"))?;
+            if message["method"] == method {
+                return Ok(message);
+            }
+            self.notifications.push(message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_limited() {
+        let mut line = Vec::new();
+        let mut ok = io::Cursor::new(b"{}\n{\"a\":1}".to_vec());
+        assert!(read_line(&mut ok, &mut line).unwrap());
+        assert_eq!(line, b"{}");
+        line.clear();
+        assert!(
+            read_line(&mut ok, &mut line).unwrap(),
+            "the last line needs no \\n"
+        );
+        line.clear();
+        assert!(!read_line(&mut ok, &mut line).unwrap());
+        let mut long = io::Cursor::new(vec![b'x'; MAX_LINE + 10]);
+        assert!(read_line(&mut long, &mut line).is_err());
+    }
+
+    #[test]
+    fn steady_leaves_out_what_moves() {
+        let a = json!({"outgoing": {"state": "active", "since_ms": 1, "rtt_us": 5},
+                       "input": {"last_event_ms": 3, "capture": true}});
+        let b = json!({"outgoing": {"state": "active", "since_ms": 9, "rtt_us": 7},
+                       "input": {"last_event_ms": 4, "capture": true}});
+        assert_eq!(steady(&a), steady(&b));
+        let c = json!({"outgoing": {"state": "connected", "since_ms": 9, "rtt_us": 7},
+                       "input": {"last_event_ms": 4, "capture": true}});
+        assert_ne!(steady(&a), steady(&c));
+    }
+}

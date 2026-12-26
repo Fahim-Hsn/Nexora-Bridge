@@ -18,7 +18,7 @@ use nb_core::peers::{Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::target::Target;
-use nb_core::{clipboard, logs, sender, Link};
+use nb_core::{clipboard, ipc, logs, sender, Link};
 use nb_net::{Allow, Announcement, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust};
 use nb_platform::{InputInjector, ScreenInfo};
 
@@ -66,7 +66,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
         Mode::Link(ip) => link(ip, config, &stop)?,
         Mode::Listen { allow, dry_run } => {
             let identity = identity()?;
-            let (trust, allow, _discovery) = if allow.is_loopback() {
+            let (trust, allow, discovery) = if allow.is_loopback() {
                 (Trust::Any, Allow::Loopback, None)
             } else {
                 let target = Target::choose(Some(allow), &Peers::load()?)?;
@@ -74,6 +74,16 @@ fn run(args: args::Args) -> anyhow::Result<()> {
                 (target.trust, Allow::Ip(allow), discovery)
             };
             let (mut net, mut receiver) = listen(&identity, trust, allow, &config, dry_run)?;
+            // Tools and tests on loopback need no UI, and a second daemon must not fail on it.
+            let _ui = (allow != Allow::Loopback).then(|| {
+                serve_ui(
+                    &identity,
+                    "listen",
+                    &config,
+                    receiver.link(),
+                    discovery.clone(),
+                )
+            });
             let _power = watch_power(receiver.link());
             watch_permission(receiver.link());
             // On loopback anyone on this computer could connect; tools need no clipboard.
@@ -90,6 +100,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
                 .as_ref()
                 .and_then(|_| announce(&identity, config.port));
             let link = Arc::new(Link::default());
+            let _ui = serve_ui(&identity, "peer", &config, link.clone(), discovery.clone());
             let _power = watch_power(link.clone());
             watch_permission(link.clone());
             control(&identity, &target, discovery, config, None, &link, &stop)?
@@ -118,6 +129,7 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         false,
     )?;
     let link = receiver.link();
+    let _ui = serve_ui(&identity, "link", &config, link.clone(), discovery.clone());
     let _power = watch_power(link.clone());
     watch_permission(link.clone());
     let clips = net.clipboard();
@@ -133,6 +145,70 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         served.join().expect("receiver thread panicked")?;
         result
     })
+}
+
+/// Stops the UI server when dropped.
+struct UiServer(Arc<AtomicBool>);
+
+impl Drop for UiServer {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Serve the UI (docs/IPC.md). The daemon works without it, so a failure is only a warning.
+fn serve_ui(
+    identity: &Identity,
+    mode: &'static str,
+    config: &Config,
+    link: Arc<Link>,
+    discovery: Option<Arc<Discovery>>,
+) -> Option<UiServer> {
+    let endpoint = ipc::endpoint()?;
+    let listener = match ipc::bind(&endpoint) {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::warn!("the UI cannot connect to this daemon: {e}");
+            return None;
+        }
+    };
+    let peers = move || {
+        let paired = Peers::load().map(|p| p.0).unwrap_or_default();
+        paired
+            .into_iter()
+            .map(|p| {
+                let id = p.key.device_id().to_string();
+                let seen = discovery.as_ref().and_then(|d| d.find(&id));
+                ipc::PeerView {
+                    name: seen.as_ref().map(|s| s.name.clone()),
+                    os: seen.as_ref().map(|s| s.os.clone()),
+                    addr: seen
+                        .as_ref()
+                        .and_then(|s| s.addrs.first().map(|a| a.ip()))
+                        .or(p.addr),
+                    found: seen.is_some(),
+                    id,
+                }
+            })
+            .collect()
+    };
+    let context = ipc::Context {
+        link,
+        device: ipc::Device {
+            id: identity.device_id().to_string(),
+            name: hostname(),
+            os: std::env::consts::OS.into(),
+        },
+        mode,
+        config: config.clone(),
+        peer_side: PEER_SIDE,
+        peers: Box::new(peers),
+        displays: Box::new(|| platform::Screens.displays()),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    ipc::serve(listener, Arc::new(context), stop.clone());
+    tracing::info!(%endpoint, "the UI can connect");
+    Some(UiServer(stop))
 }
 
 /// Without it the heartbeat still notices the sleep, only later.

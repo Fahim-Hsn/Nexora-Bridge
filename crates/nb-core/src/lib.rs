@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod config;
 pub mod held;
+pub mod ipc;
 pub mod layout;
 pub mod logs;
 pub mod peers;
@@ -10,10 +11,11 @@ pub mod receiver;
 pub mod router;
 pub mod sender;
 pub mod session;
+pub mod status;
 pub mod target;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
@@ -44,6 +46,9 @@ pub struct Link {
     pub permission_lost: AtomicU32,
     /// Set when the clipboard is synced.
     pub clipboard: OnceLock<Sender<Leaving>>,
+    /// What the UI sees of each direction.
+    pub outgoing: Arc<status::Direction>,
+    pub incoming: Arc<status::Direction>,
 }
 
 impl Link {
