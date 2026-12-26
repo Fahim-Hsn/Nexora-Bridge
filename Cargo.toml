@@ -10,6 +10,8 @@ members = [
     "tools/fake-sender",
     "tools/latency-bench",
 ]
+# The Tauri UI has its own lockfile, so `cargo test --all` and Linux CI need no WebView.
+exclude = ["crates/nb-ui"]
 
 [workspace.package]
 version = "0.0.1"
