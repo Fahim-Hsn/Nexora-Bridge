@@ -167,6 +167,12 @@ pub fn serve(listener: Listener, context: Arc<Context>, stop: Arc<AtomicBool>) -
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok(stream) => {
+                        // On macOS an accepted socket inherits the listener's non-blocking
+                        // mode; the connection reads blocking.
+                        if let Err(e) = stream.set_nonblocking(false) {
+                            tracing::warn!("the UI cannot connect: {e}");
+                            continue;
+                        }
                         let context = context.clone();
                         let stop = stop.clone();
                         let _ = std::thread::Builder::new()
