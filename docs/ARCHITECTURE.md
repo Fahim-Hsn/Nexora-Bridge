@@ -212,6 +212,7 @@ pub enum Msg {
     ClipRequest { id: u64, kind: ClipKind },
     ScreensChanged { displays: Vec<Display> },
     Ping { t: u64 }, Pong { t: u64 },
+    Layout { side: Side, shift: i16, rev: u32 },     // where the sender has this peer
     Bye { reason: ByeReason },
 
     // ---- Datagram (QUIC unreliable datagram, order not required) ----
@@ -300,6 +301,16 @@ device = "fahim-mac"    # MacBook, on the left
 id = 1
 rect = { x = -1440, y = 90, w = 1440, h = 900 }   # logical points
 ```
+
+**Until multi-monitor layouts (v1.0)** `layout.toml` holds one place for the other computer:
+
+```toml
+peer_side = "left"   # left, right, top or bottom
+shift = 0            # along that edge, down or right, in thousandths of it (-900 to 900)
+rev = 0              # goes up with every change by the user
+```
+
+The outermost display on that side has the edge. Each computer has its own file; the daemons send each other their layout with every ping, and the one with the higher `rev` counts on both, mirrored.
 
 **Switching rules**
 

@@ -21,7 +21,7 @@ use nb_platform::Display;
 use serde_json::{json, Value};
 
 use crate::config::{Config, Settings};
-use crate::layout::{Layout, Side};
+use crate::layout::{Side, MAX_SHIFT};
 use crate::pairing::{self, Event, Pairing};
 use crate::peers::{self, Peers};
 use crate::session::State;
@@ -101,7 +101,6 @@ pub struct Context {
     pub mode: &'static str,
     /// As the daemon runs; `config.set` changes the file and this, not the running daemon.
     pub config: Mutex<Config>,
-    pub peer_side: Mutex<Side>,
     /// Where config.toml and layout.toml are written. `None`: nowhere, they cannot be set.
     pub dir: Option<PathBuf>,
     pub peers: Box<dyn Fn() -> Vec<PeerView> + Send + Sync>,
@@ -525,21 +524,29 @@ fn set_layout(params: &Value, context: &Context) -> Answer {
         .ok_or_else(|| {
             (
                 code::INVALID_PARAMS,
-                "\"peer_side\" must be \"left\" or \"right\"".into(),
+                "\"peer_side\" must be \"left\", \"right\", \"top\" or \"bottom\"".into(),
             )
         })?;
+    let shift = match params.get("shift") {
+        None => Some(0),
+        Some(v) => v.as_i64().and_then(|v| i16::try_from(v).ok()),
+    }
+    .filter(|v| (-MAX_SHIFT..=MAX_SHIFT).contains(v))
+    .ok_or_else(|| {
+        let message = format!("\"shift\" must be a whole number from -{MAX_SHIFT} to {MAX_SHIFT}");
+        (code::INVALID_PARAMS, message)
+    })?;
     let Some(dir) = &context.dir else {
         return Err((
             code::IO,
             "no folder for layout.toml on this computer".into(),
         ));
     };
-    Layout { peer_side: side }
-        .save(dir)
-        .map_err(|e| (code::IO, format!("{e:#}")))?;
-    *context.peer_side.lock().unwrap_or_else(|e| e.into_inner()) = side;
-    // The edge is set up when the daemon starts; hot reload comes in v1.0.
-    Ok(json!({"ok": true, "restart_needed": true}))
+    let layout = context.link.layout.get().changed_to(side, shift);
+    layout.save(dir).map_err(|e| (code::IO, format!("{e:#}")))?;
+    // The router and the receiver follow at once, and the router tells the other computer.
+    context.link.layout.set(layout);
+    Ok(json!({"ok": true, "restart_needed": false}))
 }
 
 /// Fields that are left out keep their value. Everything is checked before anything is written.
@@ -893,9 +900,9 @@ fn layout(context: &Context) -> Value {
             })
         })
         .collect();
-    let side = *context.peer_side.lock().unwrap_or_else(|e| e.into_inner());
+    let layout = context.link.layout.get();
     // The other computer does not report its displays yet.
-    json!({"peer_side": side.name(), "local": displays, "peer": []})
+    json!({"peer_side": layout.peer_side.name(), "shift": layout.shift, "local": displays, "peer": []})
 }
 
 /// A blocking test client, also usable by tools.

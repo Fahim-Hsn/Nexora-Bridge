@@ -4,7 +4,7 @@
 // `?scene=` picks the state: active (default), connected, reconnecting, disconnected, idle.
 // `?kvm` pretends that Barrier is running, `?pc` that this computer is the PC.
 
-import type { Config, DiagCheck, Direction, Layout, Peer, Status, Transport } from "./ipc";
+import type { Config, DiagCheck, Direction, Layout, Peer, Side, Status, Transport } from "./ipc";
 
 const onPc = new URLSearchParams(location.search).has("pc");
 const MAC = { id: "b6aef90cc75c68ebe94bc25d326b7906", name: "Fahims-MacBook", os: "macos" as const };
@@ -35,7 +35,9 @@ export function fakeTransport(): Transport {
   const push = (method: string, params: unknown) => notify.forEach((h) => h(method, params));
 
   let paired: Peer[] = s === "idle" ? [] : [{ ...OTHER, found: s !== "disconnected" }];
-  let peerSide: "left" | "right" = onPc ? "left" : "right";
+  // `?side=top&shift=300` starts with that layout.
+  let peerSide = (params.get("side") ?? (onPc ? "left" : "right")) as Side;
+  let shift = Number(params.get("shift") ?? 0);
   let config: Config = {
     port: 47200,
     return_hotkeys: ["Ctrl+Alt+Home", "Ctrl+Alt+Esc"],
@@ -108,8 +110,10 @@ export function fakeTransport(): Transport {
 
   const layout = (): Layout => ({
     peer_side: peerSide,
+    shift,
     local: [{ x: 0, y: 0, w: 1512, h: 982, scale: 2, primary: true }],
-    peer: paired.length ? [{ x: 0, y: 0, w: 2560, h: 1440, scale: 1, primary: true }] : [],
+    // The real daemon does not know it yet either.
+    peer: [],
   });
 
   const handlers: Record<string, (p: any) => unknown> = {
@@ -172,9 +176,10 @@ export function fakeTransport(): Transport {
       return { removed: paired.length < before, restart_needed: true };
     },
     "layout.get": layout,
-    "layout.set": ({ peer_side }: { peer_side: "left" | "right" }) => {
-      peerSide = peer_side;
-      return { ok: true, restart_needed: true };
+    "layout.set": (p: { peer_side: Side; shift?: number }) => {
+      peerSide = p.peer_side;
+      shift = p.shift ?? 0;
+      return { ok: true, restart_needed: false };
     },
     "config.get": () => config,
     "config.set": (p: Partial<Config>) => {

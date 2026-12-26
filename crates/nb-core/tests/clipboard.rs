@@ -6,10 +6,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{wait_for, Fake, StopOnDrop, SCREEN};
+use common::{wait_for, Fake, StopOnDrop};
 use nb_core::config::{Config, Remap};
 use nb_core::held::Held;
-use nb_core::layout::{Edge, Side};
+use nb_core::layout::Side;
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{clipboard, sender, Link};
@@ -55,7 +55,7 @@ fn the_clipboard_follows_control() {
 
     let (side, remap) = (Side::Right, Remap::default());
     let mut receiver = Receiver::new(fake.clone(), fake.clone(), Held::default(), side, remap);
-    let (pc_link, mac_link) = (Link::default(), receiver.link());
+    let (pc_link, mac_link) = (Link::new(Side::Left), receiver.link());
     let limit = 1 << 20;
     let board = Box::new(pc.clone());
     clipboard::start(board, &pc_link, client.clipboard(), None, limit).unwrap();
@@ -66,9 +66,17 @@ fn the_clipboard_follows_control() {
         let _stop = StopOnDrop(&stop);
         s.spawn(|| serve(&mut server, &mut receiver, &stop).unwrap());
         s.spawn(|| {
-            let edge = Edge::of(&[SCREEN], Side::Left);
-            let mut router = Router::new(edge, Config::default().return_hotkeys);
-            sender::run(&mut client, &fake, &events, &mut router, &pc_link, &stop).unwrap();
+            let mut router = Router::new(None, Config::default().return_hotkeys);
+            sender::run(
+                &mut client,
+                &fake,
+                &fake,
+                &events,
+                &mut router,
+                &pc_link,
+                &stop,
+            )
+            .unwrap();
         });
         let to_mac = || {
             wait_for("switch", || {

@@ -1,14 +1,15 @@
 //! Sender and receiver joined over loopback UDP, with a fake platform.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{wait_for, Fake, StopOnDrop, SCREEN};
+use common::{wait_for, Fake, StopOnDrop};
 use crossbeam_channel::Sender;
 use nb_core::config::{Config, Remap};
 use nb_core::held::Held;
-use nb_core::layout::{Edge, Side};
+use nb_core::layout::{Layout, Side};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
@@ -49,16 +50,14 @@ fn switch_click_and_lose_the_peer() {
             serve(&mut server, &mut r, &stop_rx).unwrap();
         });
         let controller = s.spawn(|| {
-            let mut router = Router::new(
-                Edge::of(&[SCREEN], Side::Left),
-                Config::default().return_hotkeys,
-            );
+            let mut router = Router::new(None, Config::default().return_hotkeys);
             sender::run(
                 &mut client,
                 &fake,
+                &fake,
                 &rx,
                 &mut router,
-                &Link::default(),
+                &Link::new(Side::Left),
                 &stop_tx,
             )
             .unwrap();
@@ -116,6 +115,7 @@ struct Machine {
     fake: Fake,
     /// Where its own mouse and keyboard are plugged in.
     input: Sender<RawEvent>,
+    link: Arc<Link>,
 }
 
 impl Machine {
@@ -161,16 +161,20 @@ fn both_machines_can_control_each_other() {
                 Remap::default(),
             );
             let link = receiver.link();
+            let shown = link.clone();
             let (f, stop) = (fake.clone(), &stop);
             s.spawn(move || serve(&mut net, &mut receiver, stop).unwrap());
             s.spawn(move || {
                 let mut client =
                     QuicSender::connect(&Identity::ephemeral().unwrap(), Trust::Any, peer).unwrap();
-                let mut router =
-                    Router::new(Edge::of(&[SCREEN], side), Config::default().return_hotkeys);
-                sender::run(&mut client, &f, &events, &mut router, &link, stop).unwrap();
+                let mut router = Router::new(None, Config::default().return_hotkeys);
+                sender::run(&mut client, &f, &f, &events, &mut router, &link, stop).unwrap();
             });
-            Machine { fake, input }
+            Machine {
+                fake,
+                input,
+                link: shown,
+            }
         };
         let pc = start(Side::Left, addrs[1]);
         let mac = start(Side::Right, addrs[0]);
@@ -218,6 +222,38 @@ fn both_machines_can_control_each_other() {
         });
         assert!(mac.fake.has("local cursor 989 500"));
         wait_for("release", || pc.fake.has("key 0xe0 false"));
+
+        // The user puts the Mac above the PC, half an edge to the right, on the PC only.
+        let above = pc.link.layout.get().changed_to(Side::Top, 500);
+        pc.link.layout.set(above);
+        let below = Layout {
+            peer_side: Side::Bottom,
+            shift: -500,
+            rev: 1,
+        };
+        wait_for("the Mac to follow", || mac.link.layout.get() == below);
+        let up = |x| {
+            pc.input.send(RawEvent::MousePos { x, y: 0 }).unwrap();
+            pc.input
+                .send(RawEvent::MouseDelta { dx: 0, dy: -1 })
+                .unwrap();
+        };
+        pc.push(0, -1);
+        up(100);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!pc.fake.is_grabbed(), "the Mac is not there any more");
+        wait_for("PC controls the Mac above", || {
+            up(750);
+            pc.fake.is_grabbed()
+        });
+        wait_for("enter from below", || mac.fake.has("abs 251 998"));
+        wait_for("back down to the PC", || {
+            pc.input
+                .send(RawEvent::MouseDelta { dx: 0, dy: 20 })
+                .unwrap();
+            !pc.fake.is_grabbed()
+        });
+        assert!(pc.fake.has("local cursor 750 10"));
     });
 }
 
@@ -240,7 +276,7 @@ fn sleep_and_a_lost_permission_give_control_back() {
     )
     .unwrap();
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
-    let link = Link::default();
+    let link = Link::new(Side::Left);
 
     std::thread::scope(|s| {
         let _stop = (StopOnDrop(&stop_rx), StopOnDrop(&stop_tx));
@@ -255,11 +291,8 @@ fn sleep_and_a_lost_permission_give_control_back() {
             serve(&mut server, &mut r, &stop_rx).unwrap();
         });
         s.spawn(|| {
-            let mut router = Router::new(
-                Edge::of(&[SCREEN], Side::Left),
-                Config::default().return_hotkeys,
-            );
-            sender::run(&mut client, &fake, &rx, &mut router, &link, &stop_tx).unwrap();
+            let mut router = Router::new(None, Config::default().return_hotkeys);
+            sender::run(&mut client, &fake, &fake, &rx, &mut router, &link, &stop_tx).unwrap();
         });
         let switch = || {
             wait_for("switch", || {

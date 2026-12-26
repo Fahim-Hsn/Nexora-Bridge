@@ -24,6 +24,7 @@ use crossbeam_channel::Sender;
 use nb_platform::PowerEvent;
 
 use crate::clipboard::Leaving;
+use crate::layout::{Layout, SharedLayout};
 
 /// How often the sending side pings.
 pub const HEARTBEAT: Duration = Duration::from_millis(500);
@@ -48,6 +49,8 @@ pub struct Link {
     pub permission_lost: AtomicU32,
     /// Set when the clipboard is synced.
     pub clipboard: OnceLock<Sender<Leaving>>,
+    /// Where the peer is. The UI and the peer change it, the router and the receiver follow.
+    pub layout: SharedLayout,
     /// What the UI sees of each direction.
     pub outgoing: Arc<status::Direction>,
     pub incoming: Arc<status::Direction>,
@@ -81,6 +84,13 @@ impl Switch {
 }
 
 impl Link {
+    pub fn new(layout: impl Into<Layout>) -> Self {
+        Self {
+            layout: SharedLayout::new(layout.into()),
+            ..Self::default()
+        }
+    }
+
     /// On the input path: one atomic store.
     pub(crate) fn input_seen(&self) {
         self.last_input

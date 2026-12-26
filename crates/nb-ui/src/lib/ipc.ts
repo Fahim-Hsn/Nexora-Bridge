@@ -53,8 +53,12 @@ export interface Screen {
   primary: boolean;
 }
 
+export type Side = "left" | "right" | "top" | "bottom";
+
 export interface Layout {
-  peer_side: "left" | "right";
+  peer_side: Side;
+  /** How far the other computer is shifted along the edge, down or right, in thousandths. */
+  shift: number;
   local: Screen[];
   peer: Screen[];
 }
@@ -125,7 +129,7 @@ export interface Calls {
   "peers.cancel": [undefined, { ok: boolean }];
   "peers.remove": [{ id: string }, { removed: boolean; restart_needed: boolean }];
   "layout.get": [undefined, Layout];
-  "layout.set": [{ peer_side: "left" | "right" }, { ok: boolean; restart_needed: boolean }];
+  "layout.set": [{ peer_side: Side; shift?: number }, { ok: boolean; restart_needed: boolean }];
   "config.get": [undefined, Config];
   "config.set": [Partial<Config>, { ok: boolean; restart_needed: string[] }];
   "diag.run": [undefined, { started: boolean }];
