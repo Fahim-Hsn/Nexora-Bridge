@@ -10,7 +10,7 @@
 These are the defaults:
 
 ```toml
-# UDP port, the same on both computers. `--port` wins over this.
+# UDP port, the same on both computers. `--port` wins over this. Pairing uses the next one.
 port = 47200
 
 # Each of these returns control to this computer. At least one modifier is needed:

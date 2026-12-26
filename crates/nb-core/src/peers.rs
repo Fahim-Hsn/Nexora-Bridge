@@ -15,7 +15,7 @@ use anyhow::Context;
 use nb_net::{PeerKey, Trust};
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "peers.toml";
+pub const FILE: &str = "peers.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {

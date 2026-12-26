@@ -6,6 +6,7 @@ pub mod held;
 pub mod ipc;
 pub mod layout;
 pub mod logs;
+pub mod pairing;
 pub mod peers;
 pub mod receiver;
 pub mod router;

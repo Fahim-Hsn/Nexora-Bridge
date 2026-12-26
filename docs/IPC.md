@@ -75,7 +75,7 @@ No params. Result:
 }
 ```
 
-- `mode`: `"link"`, `"peer"` (control the other computer only), `"listen"` (be controlled only) or `"idle"` (not paired yet; the daemon still serves IPC so the UI can pair).
+- `mode`: `"link"`, `"peer"` (control the other computer only), `"listen"` (be controlled only) or `"idle"` (not paired yet; the daemon still serves IPC so the UI can pair). `--link` without a paired computer starts `idle`; once a pairing is saved, from the UI or with `--pair`, it goes on as `link` on the same connections: the next `status` shows the new mode.
 - `peer`: `null` when not paired. `found`: seen on the LAN through mDNS right now. `addr`: the address in use or last known, or `null`.
 - `since_ms`: time in the current state. `rtt_us`: last round trip, only where this side pings (`outgoing`), else `null`.
 - `controlled`: the other computer controls this one right now.
@@ -101,12 +101,12 @@ No params. Result: `{"devices": [{"id", "name", "os", "addrs": ["192.168.0.8"], 
 
 ### peers.pair
 
-Params: `{"addr": "192.168.0.8"}` or `{"id": "<32 hex>"}` (looked up through mDNS). Starts pairing with that computer, which must be pairing too: either its UI called `peers.pair` with this computer, or it runs `--pair`. Result at once: `{"started": true}`. Errors: `busy`, `invalid_params`.
+Params: `{"addr": "192.168.0.8"}` or `{"id": "<32 hex>"}` (looked up through mDNS). Starts pairing with that computer, which must be pairing too: either its UI called `peers.pair` with this computer, or it runs `--pair`. Pairing uses UDP port `port` + 1 (47201) on both computers, so it works while the daemons run. Result at once: `{"started": true}`. Errors: `busy`, `invalid_params`, `peer_unreachable` (that `id` is not on the LAN), `unsupported` (a daemon on loopback cannot pair).
 
 Then, as notifications on this connection:
 
-- `{"method": "pairing", "params": {"stage": "code", "code": "749894", "peer": <device>, "expires_ms": 120000}}`: show the code split 3+3 and ask the user. The answer window is 120 s, as with `--pair`.
-- `{"method": "pairing", "params": {"stage": "done", "peer": <device>}}`: both sides said yes; `peers.toml` has the new computer. The daemon starts using it as with `--link`.
+- `{"method": "pairing", "params": {"stage": "code", "code": "749894", "peer": <device>, "expires_ms": 120000}}`: show the code split 3+3 and ask the user. The answer window is 120 s, as with `--pair`. `<device>` is `{"id", "name", "os", "addrs"}`; the `id` comes from the pairing itself, `name` and `os` are `null` unless mDNS saw that same device.
+- `{"method": "pairing", "params": {"stage": "done", "peer": <device>, "restart_needed": false}}`: both sides said yes; `peers.toml` has the new computer. An `idle` daemon starts using it at once; a running one (`restart_needed: true`) at its next start.
 - `{"method": "pairing", "params": {"stage": "failed", "error": <error object>}}`: `peer_unreachable`, `timed_out` or `refused`.
 
 ### peers.confirm
@@ -119,7 +119,7 @@ No params. Ends a running pairing; the other side gets `refused`. Result: `{"ok"
 
 ### peers.remove
 
-Params: `{"id": "<32 hex>"}`. Forgets that computer: removes it from `peers.toml` and drops its connections. Result: `{"removed": true}`, or `false` if it was not paired.
+Params: `{"id": "<32 hex>"}`. Forgets that computer: removes it from `peers.toml`. A running daemon keeps its connections until its next start (hot reload comes in v1.0). Result: `{"removed": true, "restart_needed": true}`; `removed` is `false` if it was not paired. Errors: `invalid_params`, `io`.
 
 ### layout.get
 

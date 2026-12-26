@@ -1,15 +1,18 @@
 //! The IPC server over a real named pipe or Unix socket, with a test client.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nb_core::config::Config;
-use nb_core::ipc::{self, code, Client, Context, Device, PeerView};
+use nb_core::ipc::{self, code, Client, Context, Current, Device, Found, PeerView};
 use nb_core::layout::Side;
+use nb_core::pairing::Pairing;
+use nb_core::peers::{self, Peers};
 use nb_core::session::Session;
 use nb_core::{Link, Switch};
+use nb_net::Identity;
 use nb_platform::Display;
 use serde_json::{json, Value};
 
@@ -38,6 +41,7 @@ fn endpoint() -> String {
 struct Daemon {
     endpoint: String,
     link: Arc<Link>,
+    current: Arc<Current>,
     /// Stands in for the settings folder.
     dir: PathBuf,
     stop: Arc<AtomicBool>,
@@ -55,21 +59,59 @@ impl Drop for Daemon {
 }
 
 fn daemon() -> Daemon {
+    daemon_pairing(None).0
+}
+
+/// With pairing on loopback: this daemon's port and the other's. Also gives its device ID.
+fn daemon_pairing(ports: Option<(u16, u16)>) -> (Daemon, String) {
     let endpoint = endpoint();
     let link = Arc::new(Link::default());
     let dir = std::env::temp_dir().join(unique());
     std::fs::create_dir_all(&dir).unwrap();
-    let context = Context {
-        link: link.clone(),
+    let identity = Arc::new(Identity::ephemeral().unwrap());
+    let id = identity.device_id().to_string();
+    let pairing = ports.map(|(mine, theirs)| {
+        Pairing::new(
+            identity,
+            mine,
+            theirs,
+            Some(dir.join(peers::FILE)),
+            Box::new(|| {}),
+        )
+    });
+    let context = context(link.clone(), "link", &dir, pairing);
+    let listener = ipc::bind(&endpoint).expect("bind");
+    let stop = Arc::new(AtomicBool::new(false));
+    let current = Current::new(context);
+    let thread = ipc::serve(listener, current.clone(), stop.clone());
+    let daemon = Daemon {
+        endpoint,
+        link,
+        current,
+        dir,
+        stop,
+        thread: Some(thread),
+    };
+    (daemon, id)
+}
+
+fn context(
+    link: Arc<Link>,
+    mode: &'static str,
+    dir: &Path,
+    pairing: Option<Arc<Pairing>>,
+) -> Context {
+    Context {
+        link,
         device: Device {
             id: "924859db558bf4c11d2d1b32e244dcd2".into(),
             name: "PC".into(),
             os: "windows".into(),
         },
-        mode: "link",
+        mode,
         config: Mutex::new(Config::default()),
         peer_side: Mutex::new(Side::Left),
-        dir: Some(dir.clone()),
+        dir: Some(dir.to_path_buf()),
         peers: Box::new(|| {
             vec![PeerView {
                 id: "b6aef90cc75c68ebe94bc25d326b7906".into(),
@@ -89,16 +131,23 @@ fn daemon() -> Daemon {
                 scale_milli: 1000,
             }]
         }),
-    };
-    let listener = ipc::bind(&endpoint).expect("bind");
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread = ipc::serve(listener, Arc::new(context), stop.clone());
-    Daemon {
-        endpoint,
-        link,
-        dir,
-        stop,
-        thread: Some(thread),
+        discover: Box::new(|| {
+            vec![
+                Found {
+                    id: "b6aef90cc75c68ebe94bc25d326b7906".into(),
+                    name: "Mac".into(),
+                    os: "macos".into(),
+                    addrs: vec!["192.168.0.8".parse().unwrap()],
+                },
+                Found {
+                    id: "0123456789abcdef0123456789abcdef".into(),
+                    name: "Other".into(),
+                    os: "windows".into(),
+                    addrs: vec!["192.168.0.20".parse().unwrap()],
+                },
+            ]
+        }),
+        pairing,
     }
 }
 
@@ -162,6 +211,9 @@ fn mistakes_get_the_documented_codes() {
     let answer = ui.call("no.such", Value::Null).unwrap();
     assert_eq!(error_code(&answer), code::METHOD_NOT_FOUND);
     let answer = ui.call("diag.run", Value::Null).unwrap();
+    assert_eq!(error_code(&answer), code::UNSUPPORTED);
+    // This test daemon has no pairing.
+    let answer = ui.call("peers.pair", json!({"addr": "127.0.0.1"})).unwrap();
     assert_eq!(error_code(&answer), code::UNSUPPORTED);
 
     // Not JSON-RPC: answered, and the connection stays.
@@ -334,4 +386,160 @@ fn layout_set_saves_the_side() {
     assert_eq!(saved.peer_side, Side::Right);
     let layout = result(ui.call("layout.get", Value::Null).unwrap());
     assert_eq!(layout["peer_side"], "right");
+}
+
+#[test]
+fn discover_lists_the_lan_and_marks_the_paired() {
+    let d = daemon();
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    let devices = result(ui.call("peers.discover", Value::Null).unwrap())["devices"].clone();
+    assert_eq!(devices[0]["name"], "Mac");
+    assert_eq!(devices[0]["addrs"], json!(["192.168.0.8"]));
+    assert_eq!(devices[0]["paired"], true);
+    assert_eq!(devices[1]["paired"], false);
+}
+
+/// Two free UDP ports on loopback.
+fn ports() -> (u16, u16) {
+    let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    (
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+    )
+}
+
+#[test]
+fn two_daemons_pair_through_their_uis_and_forget_again() {
+    let (pa, pb) = ports();
+    let (a, a_id) = daemon_pairing(Some((pa, pb)));
+    let (b, b_id) = daemon_pairing(Some((pb, pa)));
+    let (mut ua, mut ub) = (
+        Client::connect(&a.endpoint).unwrap(),
+        Client::connect(&b.endpoint).unwrap(),
+    );
+
+    let answer = ua.call("peers.confirm", json!({"accept": true})).unwrap();
+    assert_eq!(
+        error_code(&answer),
+        code::INVALID_REQUEST,
+        "nothing to confirm"
+    );
+    let answer = ua.call("peers.pair", json!({"addr": "nowhere"})).unwrap();
+    assert_eq!(error_code(&answer), code::INVALID_PARAMS);
+    let answer = ua
+        .call(
+            "peers.pair",
+            json!({"id": "ffffffffffffffffffffffffffffffff"}),
+        )
+        .unwrap();
+    assert_eq!(error_code(&answer), code::PEER_UNREACHABLE);
+
+    let pair = json!({"addr": "127.0.0.1"});
+    assert_eq!(
+        result(ua.call("peers.pair", pair.clone()).unwrap()),
+        json!({"started": true})
+    );
+    let answer = ua.call("peers.pair", pair.clone()).unwrap();
+    assert_eq!(error_code(&answer), code::BUSY);
+    result(ub.call("peers.pair", pair).unwrap());
+
+    let (ca, cb) = (
+        ua.wait_for("pairing").unwrap(),
+        ub.wait_for("pairing").unwrap(),
+    );
+    assert_eq!(ca["params"]["stage"], "code", "{ca}");
+    assert_eq!(ca["params"]["code"], cb["params"]["code"]);
+    assert_eq!(ca["params"]["code"].as_str().unwrap().len(), 6);
+    assert_eq!(ca["params"]["peer"]["id"], b_id.as_str());
+    assert_eq!(cb["params"]["peer"]["id"], a_id.as_str());
+    assert_eq!(ca["params"]["expires_ms"], 120_000);
+
+    result(ua.call("peers.confirm", json!({"accept": true})).unwrap());
+    result(ub.call("peers.confirm", json!({"accept": true})).unwrap());
+    let (da, db) = (
+        ua.wait_for("pairing").unwrap(),
+        ub.wait_for("pairing").unwrap(),
+    );
+    assert_eq!(da["params"]["stage"], "done", "{da}");
+    assert_eq!(db["params"]["stage"], "done", "{db}");
+    assert_eq!(
+        da["params"]["restart_needed"], true,
+        "a linked daemon restarts"
+    );
+    let saved = Peers::load_from(&a.dir.join(peers::FILE)).unwrap();
+    assert_eq!(saved.0.len(), 1);
+    assert_eq!(saved.0[0].key.device_id().to_string(), b_id);
+    assert_eq!(saved.0[0].addr, Some("127.0.0.1".parse().unwrap()));
+
+    let forget = json!({"id": b_id});
+    assert_eq!(
+        result(ua.call("peers.remove", forget.clone()).unwrap()),
+        json!({"removed": true, "restart_needed": true})
+    );
+    assert!(Peers::load_from(&a.dir.join(peers::FILE))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        result(ua.call("peers.remove", forget).unwrap())["removed"],
+        false
+    );
+}
+
+#[test]
+fn a_refused_code_or_a_cancel_fails_as_refused() {
+    let (pa, pb) = ports();
+    let (a, _) = daemon_pairing(Some((pa, pb)));
+    let (b, _) = daemon_pairing(Some((pb, pa)));
+    let (mut ua, mut ub) = (
+        Client::connect(&a.endpoint).unwrap(),
+        Client::connect(&b.endpoint).unwrap(),
+    );
+    let pair = json!({"addr": "127.0.0.1"});
+    result(ua.call("peers.pair", pair.clone()).unwrap());
+    result(ub.call("peers.pair", pair).unwrap());
+    ua.wait_for("pairing").unwrap();
+    ub.wait_for("pairing").unwrap();
+    result(ua.call("peers.confirm", json!({"accept": true})).unwrap());
+    result(ub.call("peers.confirm", json!({"accept": false})).unwrap());
+    for ui in [&mut ua, &mut ub] {
+        let failed = ui.wait_for("pairing").unwrap();
+        assert_eq!(failed["params"]["stage"], "failed", "{failed}");
+        assert_eq!(failed["params"]["error"]["code"], code::REFUSED, "{failed}");
+    }
+    assert!(Peers::load_from(&a.dir.join(peers::FILE))
+        .unwrap()
+        .is_empty());
+
+    // Nobody on the other side: cancelled while looking.
+    result(ua.call("peers.pair", json!({"addr": "127.0.0.1"})).unwrap());
+    drop(b);
+    result(ua.call("peers.cancel", Value::Null).unwrap());
+    let failed = ua.wait_for("pairing").unwrap();
+    assert_eq!(failed["params"]["error"]["code"], code::REFUSED, "{failed}");
+    // And it can start again.
+    result(ua.call("peers.pair", json!({"addr": "127.0.0.1"})).unwrap());
+    result(ua.call("peers.cancel", Value::Null).unwrap());
+}
+
+#[test]
+fn connected_uis_carry_on_when_an_idle_daemon_starts_linking() {
+    let d = daemon();
+    d.current
+        .replace(context(Arc::default(), "idle", &d.dir, None));
+    let mut ui = Client::connect(&d.endpoint).unwrap();
+    result(ui.call("status.subscribe", Value::Null).unwrap());
+    assert_eq!(ui.wait_for("status").unwrap()["params"]["mode"], "idle");
+
+    // Paired: the daemon goes on with a new link and context, on the same connection.
+    let link = Arc::new(Link::default());
+    let _session = Session::new("outgoing", Instant::now()).shown_in(link.outgoing.clone());
+    d.current.replace(context(link, "link", &d.dir, None));
+    let status = ui.wait_for("status").unwrap();
+    assert_eq!(status["params"]["mode"], "link");
+    assert_eq!(status["params"]["outgoing"]["state"], "paired");
+    assert_eq!(
+        result(ui.call("status.get", Value::Null).unwrap())["mode"],
+        "link"
+    );
 }
