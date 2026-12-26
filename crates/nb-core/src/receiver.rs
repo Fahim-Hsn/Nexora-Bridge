@@ -112,6 +112,12 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         if self.last_heard.replace(now).is_none() {
             self.session.connected(now, "the peer answers");
         }
+        if matches!(
+            msg,
+            Msg::Motion { .. } | Msg::Scroll { .. } | Msg::Button { .. } | Msg::Key { .. }
+        ) {
+            self.link.incoming.count_event();
+        }
         let result = match *msg {
             Msg::Motion { dx, dy, .. } => {
                 let before = self.injector.cursor_pos();

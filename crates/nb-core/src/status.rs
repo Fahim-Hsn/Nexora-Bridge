@@ -34,6 +34,8 @@ pub struct Direction {
     rtt_samples: AtomicU32,
     /// Moves with every change of the state, so a reader can tell a change it slept through.
     changes: AtomicU32,
+    /// Input events carried in this direction: counted, never which.
+    events: AtomicU64,
 }
 
 /// What [`Direction::read`] returns.
@@ -52,6 +54,15 @@ impl Direction {
         self.state.store(code(state), Ordering::Relaxed);
         self.present.store(true, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Release);
+    }
+
+    /// On the input path: one atomic add.
+    pub fn count_event(&self) {
+        self.events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn events(&self) -> u64 {
+        self.events.load(Ordering::Relaxed)
     }
 
     pub fn set_rtt_us(&self, rtt_us: u64) {
