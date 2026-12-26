@@ -32,6 +32,31 @@ const STRAY_LIMIT: u32 = 20;
 /// How often the screens are looked at again while this machine is controlled. A closed lid
 /// takes the built-in display away, and another display may take its place.
 const SCREEN_CHECK: Duration = Duration::from_secs(1);
+/// How often the motion summary is logged at debug level while this machine is controlled.
+const MOTION_REPORT: Duration = Duration::from_secs(1);
+
+/// What arrived as motion since the last report: enough to tell a stuck cursor from odd
+/// deltas, without logging every event.
+#[derive(Default)]
+struct MotionStats {
+    n: u32,
+    sum: (i64, i64),
+    min: (i32, i32),
+    max: (i32, i32),
+    since: Option<Instant>,
+}
+
+impl MotionStats {
+    fn add(&mut self, dx: i32, dy: i32) {
+        if self.n == 0 {
+            (self.min, self.max) = ((dx, dy), (dx, dy));
+        }
+        self.n += 1;
+        self.sum = (self.sum.0 + i64::from(dx), self.sum.1 + i64::from(dy));
+        self.min = (self.min.0.min(dx), self.min.1.min(dy));
+        self.max = (self.max.0.max(dx), self.max.1.max(dy));
+    }
+}
 
 pub struct Receiver<I, S> {
     injector: I,
@@ -56,6 +81,7 @@ pub struct Receiver<I, S> {
     screens_checked: Option<Instant>,
     /// Control was refused because no screen is on; logged once until a screen is back.
     no_screen: bool,
+    motion: MotionStats,
 }
 
 impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
@@ -78,6 +104,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             inject_failed: false,
             screens_checked: None,
             no_screen: false,
+            motion: MotionStats::default(),
         }
     }
 
@@ -122,6 +149,7 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
             Msg::Motion { dx, dy, .. } => {
                 let before = self.injector.cursor_pos();
                 let result = self.injector.mouse_move_rel(dx.into(), dy.into());
+                self.motion.add(dx.into(), dy.into());
                 reply = self.pushed_over_the_edge(before, dx.into());
                 result
             }
@@ -248,6 +276,29 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         }
     }
 
+    /// Call regularly. Logs, at debug level and at most every `MOTION_REPORT`, the motion
+    /// that arrived while controlled and where the cursor is now.
+    pub fn report_motion(&mut self, now: Instant) {
+        let since = *self.motion.since.get_or_insert(now);
+        if now.duration_since(since) < MOTION_REPORT {
+            return;
+        }
+        let m = std::mem::take(&mut self.motion);
+        self.motion.since = Some(now);
+        if m.n == 0 || self.control.is_none() || !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        tracing::debug!(
+            n = m.n,
+            sum = ?m.sum,
+            min = ?m.min,
+            max = ?m.max,
+            tracked = ?self.injector.cursor_pos(),
+            real = ?self.screens.cursor_pos(),
+            "motion while controlled"
+        );
+    }
+
     fn refuse_control(&mut self, why: &str) {
         if !self.no_screen {
             tracing::warn!(
@@ -361,6 +412,7 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
         if let (Some(to), Some(msg)) = (peer, receiver.check_screens(Instant::now())) {
             let _ = net.reply(to, &msg);
         }
+        receiver.report_motion(Instant::now());
         if suspends.changed(&link.suspends) {
             receiver.peer_gone(Instant::now(), "this computer goes to sleep");
         }
@@ -373,6 +425,18 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_stats_keep_sums_and_extremes() {
+        let mut m = MotionStats::default();
+        for (dx, dy) in [(3, -2), (-7, 5), (1, 0)] {
+            m.add(dx, dy);
+        }
+        assert_eq!(m.n, 3);
+        assert_eq!(m.sum, (-3, 3));
+        assert_eq!(m.min, (-7, -2));
+        assert_eq!(m.max, (3, 5));
+    }
     use crate::layout::{tests::display, NORM_MAX};
     use nb_platform::{Button, Display, Result};
 
