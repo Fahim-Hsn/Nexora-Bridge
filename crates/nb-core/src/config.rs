@@ -21,7 +21,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 const DIR: &str = "NexoraBridge";
-const FILE: &str = "config.toml";
+pub const FILE: &str = "config.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -132,6 +132,17 @@ impl Config {
                 .collect(),
         }
     }
+}
+
+/// Write `text` to `path` through a temporary file, so a crash never leaves half a file.
+pub fn write_file(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    let part = path.with_extension("part");
+    std::fs::write(&part, text).with_context(|| format!("could not write {}", part.display()))?;
+    std::fs::rename(&part, path).with_context(|| format!("could not write {}", path.display()))
 }
 
 /// Where the file belongs on this OS.

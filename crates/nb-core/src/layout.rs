@@ -1,24 +1,73 @@
 //! Edge and coordinate math. Two machines side by side: the peer is on one side of this
 //! machine's desktop, and this machine is on the opposite side of the peer's.
 
+use std::path::Path;
+
 use nb_platform::Display;
+use serde::{Deserialize, Serialize};
 
 /// Normalized coordinates run from 0 to this across a display.
 pub const NORM_MAX: i32 = 65535;
 
 /// Where the peer is, seen from this machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Side {
     Left,
     Right,
 }
 
-/// Fixed until there is a layout editor: the Mac is on the left of the Windows PC.
+impl Side {
+    /// The name in `layout.toml` and docs/IPC.md.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// Without a `layout.toml`: the Mac is on the left of the Windows PC.
 pub const PEER_SIDE: Side = if cfg!(target_os = "macos") {
     Side::Right
 } else {
     Side::Left
 };
+
+/// Name of the layout file, next to config.toml.
+pub const LAYOUT_FILE: &str = "layout.toml";
+
+/// `layout.toml`. Each computer has its own; the UI writes it (docs/IPC.md, `layout.set`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    pub peer_side: Side,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            peer_side: PEER_SIDE,
+        }
+    }
+}
+
+impl Layout {
+    /// The file in `dir`, or the default without one.
+    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+        let path = dir.join(LAYOUT_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("mistake in {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(anyhow::anyhow!("could not read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        crate::config::write_file(&dir.join(LAYOUT_FILE), &toml::to_string(self)?)
+    }
+}
 
 /// The edge of this machine's desktop that touches the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

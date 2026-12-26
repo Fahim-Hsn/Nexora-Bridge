@@ -31,13 +31,13 @@ The UI (`nb-ui`) and the daemon (`nexora-bridge-daemon`) are separate processes.
 | -32700 | parse_error | The line is not JSON (the connection closes after this answer) |
 | -32600 | invalid_request | Not a JSON-RPC request |
 | -32601 | method_not_found | Unknown method |
-| -32602 | invalid_params | Missing or wrong parameters; `data.field` names the first wrong one |
+| -32602 | invalid_params | Missing or wrong parameters; `message` names the first wrong one |
 | 1 | busy | Another pairing or diagnostics run is going on |
 | 2 | not_paired | The method needs a paired computer and there is none |
 | 3 | peer_unreachable | The other computer did not answer |
 | 4 | timed_out | Nobody answered in time (pairing: 120 s) |
 | 5 | refused | The other side said no, or the codes did not match |
-| 6 | invalid_config | The new settings are wrong; `data.field` and `message` say why. Nothing was written |
+| 6 | invalid_config | The new settings are wrong; `message` starts with the field name and says why. Nothing was written |
 | 7 | io | A file could not be read or written; `message` has the OS error |
 | 8 | unsupported | Not on this OS or not in this build |
 
@@ -138,7 +138,7 @@ No params. Result:
 
 ### layout.set
 
-Params: `{"peer_side": "left" | "right"}`. Writes `layout.toml` and takes effect at the next switch; the other computer is told and uses the opposite side. Result: `{"ok": true}`. Errors: `invalid_params`, `io`.
+Params: `{"peer_side": "left" | "right"}`. Writes `layout.toml`; each computer keeps its own side, so set it on both. The edge is set up when the daemon starts, so it takes effect after a restart (hot reload comes in v1.0). Result: `{"ok": true, "restart_needed": true}`. Errors: `invalid_params`, `io`.
 
 ### config.get
 
@@ -178,11 +178,11 @@ Params: `{"path": "<folder>"}`. Writes `nexora-bridge-diag-<date>.zip` there: th
 
 ### control.switch
 
-Params: `{"to": "peer"}` or `{"to": "local"}`. Moves control as if the cursor had crossed the edge, or as a return hotkey does. Result: `{"ok": true}`. Errors: `not_paired`, `peer_unreachable`.
+Params: `{"to": "peer"}` or `{"to": "local"}`. Moves control as if the cursor had crossed the edge, or as a return hotkey does. To the peer it does nothing while a button is held. Result: `{"ok": true}`. Errors: `invalid_params`, `not_paired` (this daemon does not control another computer), `peer_unreachable` (the session is not connected).
 
 ### control.lock
 
-Params: `{"locked": true}` or `{"locked": false}`. While locked, the cursor does not cross the edge; the return hotkeys still work. Result: `{"ok": true}`.
+Params: `{"locked": true}` or `{"locked": false}`. While locked, the cursor does not cross the edge; the return hotkeys and `control.switch` still work. Not saved: a restart unlocks. Result: `{"ok": true}`. Errors: `invalid_params`.
 
 ## Testing
 

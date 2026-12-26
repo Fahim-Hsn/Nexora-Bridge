@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,11 @@ use interprocess::local_socket::{
 use nb_platform::Display;
 use serde_json::{json, Value};
 
-use crate::config::Config;
-use crate::layout::Side;
+use crate::config::{Config, Settings};
+use crate::layout::{Layout, Side};
+use crate::session::State;
 use crate::status::{state_name, uptime_ms, DirectionView};
-use crate::Link;
+use crate::{Link, Switch};
 
 /// Raised by a change that breaks a UI built against an older docs/IPC.md.
 pub const IPC_VERSION: u32 = 1;
@@ -82,8 +83,11 @@ pub struct Context {
     pub device: Device,
     /// `link`, `peer`, `listen` or `idle`.
     pub mode: &'static str,
-    pub config: Config,
-    pub peer_side: Side,
+    /// As the daemon runs; `config.set` changes the file and this, not the running daemon.
+    pub config: Mutex<Config>,
+    pub peer_side: Mutex<Side>,
+    /// Where config.toml and layout.toml are written. `None`: nowhere, they cannot be set.
+    pub dir: Option<PathBuf>,
     pub peers: Box<dyn Fn() -> Vec<PeerView> + Send + Sync>,
     pub displays: Box<dyn Fn() -> Vec<Display> + Send + Sync>,
 }
@@ -322,7 +326,7 @@ type Answer = Result<Value, (i64, String)>;
 
 fn call(
     method: &str,
-    _params: &Value,
+    params: &Value,
     context: &Context,
     subscribed: &Arc<AtomicBool>,
     out: &Sender<String>,
@@ -345,12 +349,19 @@ fn call(
         }
         "peers.list" => Ok(json!({"peers": peers(context)})),
         "layout.get" => Ok(layout(context)),
+        "layout.set" => set_layout(params, context),
         "config.get" => {
-            serde_json::to_value(context.config.settings()).map_err(|e| (code::IO, e.to_string()))
+            serde_json::to_value(context.config().settings()).map_err(|e| (code::IO, e.to_string()))
+        }
+        "config.set" => set_config(params, context),
+        "control.switch" => switch(params, context),
+        "control.lock" => {
+            let locked = param(params, "locked", Value::as_bool)?;
+            context.link.locked.store(locked, Ordering::Relaxed);
+            Ok(json!({"ok": true}))
         }
         "peers.discover" | "peers.pair" | "peers.confirm" | "peers.cancel" | "peers.remove"
-        | "layout.set" | "config.set" | "diag.run" | "diag.export" | "control.switch"
-        | "control.lock" => Err((
+        | "diag.run" | "diag.export" => Err((
             code::UNSUPPORTED,
             format!("{method} is not in this build yet"),
         )),
@@ -358,7 +369,128 @@ fn call(
     }
 }
 
+/// A required parameter, or `invalid_params` naming it.
+fn param<'a, T>(
+    params: &'a Value,
+    field: &str,
+    get: impl Fn(&'a Value) -> Option<T>,
+) -> Result<T, (i64, String)> {
+    params.get(field).and_then(get).ok_or_else(|| {
+        (
+            code::INVALID_PARAMS,
+            format!("missing or wrong \"{field}\""),
+        )
+    })
+}
+
+fn switch(params: &Value, context: &Context) -> Answer {
+    match param(params, "to", Value::as_str)? {
+        "local" => context.link.request(Switch::ToLocal),
+        "peer" => {
+            let Some(outgoing) = context.link.outgoing.read() else {
+                return Err((
+                    code::NOT_PAIRED,
+                    "this daemon does not control the other computer".into(),
+                ));
+            };
+            if !matches!(outgoing.state, State::Connected | State::Active) {
+                return Err((
+                    code::PEER_UNREACHABLE,
+                    "the other computer does not answer".into(),
+                ));
+            }
+            context.link.request(Switch::ToPeer);
+        }
+        _ => {
+            return Err((
+                code::INVALID_PARAMS,
+                "\"to\" must be \"peer\" or \"local\"".into(),
+            ))
+        }
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn set_layout(params: &Value, context: &Context) -> Answer {
+    let side: Side = params
+        .get("peer_side")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(|| {
+            (
+                code::INVALID_PARAMS,
+                "\"peer_side\" must be \"left\" or \"right\"".into(),
+            )
+        })?;
+    let Some(dir) = &context.dir else {
+        return Err((
+            code::IO,
+            "no folder for layout.toml on this computer".into(),
+        ));
+    };
+    Layout { peer_side: side }
+        .save(dir)
+        .map_err(|e| (code::IO, format!("{e:#}")))?;
+    *context.peer_side.lock().unwrap_or_else(|e| e.into_inner()) = side;
+    // The edge is set up when the daemon starts; hot reload comes in v1.0.
+    Ok(json!({"ok": true, "restart_needed": true}))
+}
+
+/// Fields that are left out keep their value. Everything is checked before anything is written.
+fn set_config(params: &Value, context: &Context) -> Answer {
+    let Some(changes) = params.as_object() else {
+        return Err((code::INVALID_PARAMS, "params must be an object".into()));
+    };
+    let before = context.config().settings();
+    let mut merged = serde_json::to_value(&before).map_err(|e| (code::IO, e.to_string()))?;
+    for (field, value) in changes {
+        if merged.get(field).is_none() {
+            return Err(invalid_config(field, format!("unknown setting {field:?}")));
+        }
+        merged[field] = value.clone();
+    }
+    let settings: Settings = serde_json::from_value(merged)
+        .map_err(|e| (code::INVALID_CONFIG, format!("wrong type: {e}")))?;
+    let text = toml::to_string(&settings).map_err(|e| (code::IO, e.to_string()))?;
+    let config = Config::parse(&text).map_err(|e| (code::INVALID_CONFIG, format!("{e:#}")))?;
+    let Some(dir) = &context.dir else {
+        return Err((
+            code::IO,
+            "no folder for config.toml on this computer".into(),
+        ));
+    };
+    crate::config::write_file(&dir.join(crate::config::FILE), &text)
+        .map_err(|e| (code::IO, format!("{e:#}")))?;
+    let after = config.settings();
+    *context.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    // Until hot reload (v1.0) every change waits for a restart.
+    let changed: Vec<&str> = [
+        ("port", before.port != after.port),
+        (
+            "return_hotkeys",
+            before.return_hotkeys != after.return_hotkeys,
+        ),
+        ("clipboard_mb", before.clipboard_mb != after.clipboard_mb),
+        ("remap", before.remap != after.remap),
+    ]
+    .into_iter()
+    .filter_map(|(name, changed)| changed.then_some(name))
+    .collect();
+    Ok(json!({"ok": true, "restart_needed": changed}))
+}
+
+fn invalid_config(field: &str, message: String) -> (i64, String) {
+    (code::INVALID_CONFIG, format!("{field}: {message}"))
+}
+
 impl Context {
+    fn config(&self) -> Config {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// What a subscription thread needs: the status parts only.
     fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -429,6 +561,7 @@ fn steady(status: &Value) -> Value {
 
 fn status(context: &Context) -> Value {
     let peer = peers(context).into_iter().next();
+    let config = context.config();
     let mut status = json!({
         "ipc_version": IPC_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
@@ -436,8 +569,8 @@ fn status(context: &Context) -> Value {
         "mode": context.mode,
         "peer": peer,
         "clipboard": {
-            "enabled": context.config.clipboard_limit > 0,
-            "limit_mb": context.config.settings().clipboard_mb,
+            "enabled": config.clipboard_limit > 0,
+            "limit_mb": config.settings().clipboard_mb,
         },
     });
     refresh(&mut status, &context.link);
@@ -497,12 +630,9 @@ fn layout(context: &Context) -> Value {
             })
         })
         .collect();
-    let side = match context.peer_side {
-        Side::Left => "left",
-        Side::Right => "right",
-    };
+    let side = *context.peer_side.lock().unwrap_or_else(|e| e.into_inner());
     // The other computer does not report its displays yet.
-    json!({"peer_side": side, "local": displays, "peer": []})
+    json!({"peer_side": side.name(), "local": displays, "peer": []})
 }
 
 /// A blocking test client, also usable by tools.

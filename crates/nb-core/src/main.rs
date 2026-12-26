@@ -13,7 +13,7 @@ use anyhow::Context;
 use args::Mode;
 use nb_core::config::Config;
 use nb_core::held::Held;
-use nb_core::layout::{Edge, PEER_SIDE};
+use nb_core::layout::{Edge, Layout, Side};
 use nb_core::peers::{Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
@@ -147,6 +147,20 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     })
 }
 
+/// Where the other computer is, from layout.toml; read once, when the daemon starts.
+fn peer_side() -> Side {
+    static SIDE: std::sync::OnceLock<Side> = std::sync::OnceLock::new();
+    *SIDE.get_or_init(|| {
+        let layout = nb_core::config::dir().map_or(Ok(Layout::default()), |dir| Layout::load(&dir));
+        layout
+            .inspect_err(|e| {
+                tracing::warn!("{e:#}; the other computer is taken to be on the default side")
+            })
+            .unwrap_or_default()
+            .peer_side
+    })
+}
+
 /// Stops the UI server when dropped.
 struct UiServer(Arc<AtomicBool>);
 
@@ -200,8 +214,9 @@ fn serve_ui(
             os: std::env::consts::OS.into(),
         },
         mode,
-        config: config.clone(),
-        peer_side: PEER_SIDE,
+        config: Mutex::new(config.clone()),
+        peer_side: Mutex::new(peer_side()),
+        dir: nb_core::config::dir(),
         peers: Box::new(peers),
         displays: Box::new(|| platform::Screens.displays()),
     };
@@ -306,7 +321,7 @@ fn listen(
             injector,
             platform::Screens,
             held,
-            PEER_SIDE,
+            peer_side(),
             config.remap.clone(),
         ),
     ))
@@ -327,7 +342,7 @@ fn control(
     if target.peer.is_some() {
         sync_clipboard(&config, link, net.clipboard(), incoming);
     }
-    let edge = Edge::of(&platform::Screens.displays(), PEER_SIDE);
+    let edge = Edge::of(&platform::Screens.displays(), peer_side());
     let mut router = Router::new(edge, config.return_hotkeys);
     let (tx, rx) = crossbeam_channel::bounded(sender::CHANNEL_CAPACITY);
     capture.start(tx)?;

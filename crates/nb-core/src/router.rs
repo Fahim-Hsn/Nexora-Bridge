@@ -8,7 +8,7 @@ use nb_protocol::Msg;
 
 use crate::config::Hotkey;
 use crate::held::Held;
-use crate::layout::Edge;
+use crate::layout::{Edge, NORM_MAX};
 
 /// Motion is added up for this long and sent as one packet.
 const COALESCE: Duration = Duration::from_millis(2);
@@ -43,6 +43,8 @@ pub enum ReturnReason {
     Suspend,
     /// The OS took away the permission to capture input, so the grab may no longer work.
     PermissionLost,
+    /// The user asked for it in the UI.
+    Requested,
 }
 
 /// Receives the router's actions, in order.
@@ -72,6 +74,8 @@ pub struct Router {
     returned: Option<ReturnReason>,
     /// No switch before this, see [`REFUSED_HOLD`].
     hold_until: Option<Instant>,
+    /// The user locked the cursor to this machine; the return hotkeys still work.
+    locked: bool,
 }
 
 impl Router {
@@ -92,7 +96,31 @@ impl Router {
             switch_seq: 0,
             returned: None,
             hold_until: None,
+            locked: false,
         }
+    }
+
+    /// While locked, the cursor does not cross the edge.
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+    }
+
+    /// Hand control to the peer without crossing the edge, as the UI asks. The cursor enters
+    /// in the middle of the edge if this machine's cursor is not known. Ends a visit of the peer
+    /// instead if it controls this machine, as pushing against the edge does.
+    pub fn switch_to_peer(&mut self, out: Out) {
+        let Some(edge) = self.edge else {
+            return;
+        };
+        if self.remote || !self.peer_alive || self.held.any_button() {
+            return;
+        }
+        if self.controlled {
+            out(Action::HandBack);
+            return;
+        }
+        let y = self.cursor.map_or(NORM_MAX / 2, |c| edge.normalize_y(c.1));
+        self.enter(edge, y, out);
     }
 
     /// Is the peer being controlled right now?
@@ -216,7 +244,7 @@ impl Router {
         let (Some(edge), Some(cursor)) = (self.edge, self.cursor) else {
             return;
         };
-        if self.hold_until.is_some_and(|t| now < t) {
+        if self.locked || self.hold_until.is_some_and(|t| now < t) {
             return;
         }
         // A held button means a drag is going on.
@@ -231,6 +259,11 @@ impl Router {
             out(Action::HandBack);
             return;
         }
+        self.enter(edge, edge.normalize_y(cursor.1), out);
+    }
+
+    /// Control goes to the peer, entering at the normalized height `y`.
+    fn enter(&mut self, edge: Edge, y: i32, out: Out) {
         self.remote = true;
         self.pending = (0, 0);
         self.last_motion = None;
@@ -238,7 +271,7 @@ impl Router {
         out(Action::Grab(true));
         out(Action::Send(Msg::Enter {
             x: edge.peer_x(),
-            y: edge.normalize_y(cursor.1),
+            y,
             mods: 0,
             seq: self.switch_seq,
         }));
@@ -299,7 +332,7 @@ fn clamp_i16(v: i32) -> i16 {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::layout::{tests::display, Side, NORM_MAX};
+    use crate::layout::{tests::display, Side};
     use nb_protocol::Button;
 
     const HID_LEFT_CTRL: u16 = 0xE0;
@@ -377,6 +410,55 @@ mod tests {
                 })
             ]
         );
+    }
+
+    #[test]
+    fn a_locked_cursor_stays_but_the_hotkey_still_returns() {
+        let mut r = Rig::new();
+        r.router.set_locked(true);
+        r.send(RawEvent::MousePos { x: 0, y: 10 });
+        assert_eq!(r.delta(-5, 0), []);
+        r.router.set_locked(false);
+        assert!(r.delta(-5, 0).contains(&Action::Grab(true)));
+        // Locking while remote does not trap the user over there.
+        r.router.set_locked(true);
+        r.key(HID_LEFT_CTRL, true);
+        r.key(0xE2, true);
+        assert_eq!(r.key(HID_HOME, true), home_actions());
+    }
+
+    #[test]
+    fn the_ui_can_switch_without_the_edge() {
+        let mut r = Rig::new();
+        let mut actions = Vec::new();
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        let enter = Action::Send(Msg::Enter {
+            x: NORM_MAX,
+            y: NORM_MAX / 2,
+            mods: 0,
+            seq: 1,
+        });
+        assert_eq!(actions, [Action::Grab(true), enter], "middle of the edge");
+        assert!(r.router.is_remote());
+        actions.clear();
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        assert_eq!(actions, [], "already there");
+        r.router
+            .return_home(ReturnReason::Requested, &mut |a| actions.push(a));
+        assert_eq!(actions, home_actions());
+        assert_eq!(r.router.last_return(), Some(ReturnReason::Requested));
+
+        // While the peer controls this machine, asking ends that visit instead.
+        actions.clear();
+        r.router.set_controlled(true, &mut |_| {});
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        assert_eq!(actions, [Action::HandBack]);
+        // And never to a peer that does not answer.
+        actions.clear();
+        r.router.set_controlled(false, &mut |_| {});
+        r.router.set_peer_alive(false, &mut |_| {});
+        r.router.switch_to_peer(&mut |a| actions.push(a));
+        assert_eq!(actions, []);
     }
 
     #[test]
