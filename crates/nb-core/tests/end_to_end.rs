@@ -258,7 +258,7 @@ fn both_machines_can_control_each_other() {
 }
 
 #[test]
-fn sleep_and_a_lost_permission_give_control_back() {
+fn sleep_a_lost_permission_and_a_new_monitor() {
     let fake = Fake::default();
     let (stop_rx, stop_tx) = (AtomicBool::new(false), AtomicBool::new(false));
     let mut server = QuicReceiver::bind(
@@ -313,5 +313,20 @@ fn sleep_and_a_lost_permission_give_control_back() {
             // The sender's loop wakes at least with every heartbeat.
             assert!(since.elapsed() < Duration::from_secs(1), "{what}");
         }
+
+        // A second monitor on the left takes over the edge.
+        fake.second.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1600));
+        let push = |x| {
+            tx.send(RawEvent::MousePos { x, y: 500 }).unwrap();
+            tx.send(RawEvent::MouseDelta { dx: -1, dy: 0 }).unwrap();
+        };
+        push(0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!fake.is_grabbed(), "the second monitor is there");
+        wait_for("switch from the second monitor", || {
+            push(-1000);
+            fake.is_grabbed()
+        });
     });
 }

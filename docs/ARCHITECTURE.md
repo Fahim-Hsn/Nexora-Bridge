@@ -310,7 +310,7 @@ shift = 0            # along that edge, down or right, in thousandths of it (-90
 rev = 0              # goes up with every change by the user
 ```
 
-A computer with several displays counts as one block, and its edge is the outline of all displays on that side: at each position along the edge the outermost display there has it. The cursor never enters in a gap between displays. Displays plugged in, removed or rearranged count within a second. Each computer has its own file; the daemons send each other their layout with every ping, and the one with the higher `rev` counts on both, mirrored.
+A computer with several displays counts as one block, and its edge is the outline of all displays on that side: at each position along the edge the outermost display there has it. The cursor never enters in a gap between displays. Displays plugged in, removed or rearranged count within a second, or when the cursor is back if it is on the other computer. Each computer has its own file; the daemons send each other their layout with every ping, and the one with the higher `rev` counts on both, mirrored.
 
 **Switching rules**
 

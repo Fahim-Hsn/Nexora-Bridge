@@ -19,7 +19,7 @@ use crate::{Link, Seen, Switch, HEARTBEAT, PEER_TIMEOUT};
 
 /// Time between pings until the peer answers.
 const FIRST_PING: Duration = Duration::from_millis(100);
-/// How often to look whether the displays have changed.
+/// How often to look whether the displays have changed, while the cursor is on this computer.
 const SCREEN_CHECK: Duration = Duration::from_secs(1);
 /// Size of the capture → router channel.
 pub const CHANNEL_CAPACITY: usize = 1024;
@@ -59,15 +59,15 @@ pub fn run(
         }
         // The pings wake this loop soon enough for this too.
         let current = link.layout.get();
-        if current != layout {
+        let rearranged = current != layout;
+        if rearranged {
             layout = current;
             // Tell the peer now.
             next_ping = now;
-            next_screens = now;
         }
-        // A display may have been added, removed or moved. Listing them allocates, so not for
-        // every event.
-        if now >= next_screens {
+        // A display may have been added, removed or moved. Listing them allocates and can take
+        // half a millisecond, so not while input goes to the peer.
+        if rearranged || (now >= next_screens && !router.is_remote()) {
             router.set_edge(Edge::of(&screens.displays(), layout));
             next_screens = now + SCREEN_CHECK;
         }
