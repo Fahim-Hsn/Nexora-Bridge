@@ -111,8 +111,12 @@ export function fakeTransport(): Transport {
   const layout = (): Layout => ({
     peer_side: peerSide,
     shift,
-    local: [{ x: 0, y: 0, w: 1512, h: 982, scale: 2, primary: true }],
-    // The real daemon does not know it yet either.
+    local: [
+      { x: 0, y: 0, w: 1512, h: 982, scale: 2, primary: true },
+      // `?screens`: a second, lower and smaller monitor on the right.
+      ...(params.has("screens") ? [{ x: 1512, y: 300, w: 1280, h: 800, scale: 1, primary: false }] : []),
+    ],
+    // The real daemon does not know it either.
     peer: [],
   });
 

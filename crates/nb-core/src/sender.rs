@@ -19,6 +19,8 @@ use crate::{Link, Seen, Switch, HEARTBEAT, PEER_TIMEOUT};
 
 /// Time between pings until the peer answers.
 const FIRST_PING: Duration = Duration::from_millis(100);
+/// How often to look whether the displays have changed.
+const SCREEN_CHECK: Duration = Duration::from_secs(1);
 /// Size of the capture → router channel.
 pub const CHANNEL_CAPACITY: usize = 1024;
 
@@ -48,6 +50,7 @@ pub fn run(
     let mut permission_lost = Seen::new(&link.permission_lost);
     let mut layout = link.layout.get();
     router.set_edge(Edge::of(&screens.displays(), layout));
+    let mut next_screens = start + SCREEN_CHECK;
 
     let result = loop {
         let now = Instant::now();
@@ -58,9 +61,15 @@ pub fn run(
         let current = link.layout.get();
         if current != layout {
             layout = current;
-            router.set_edge(Edge::of(&screens.displays(), layout));
             // Tell the peer now.
             next_ping = now;
+            next_screens = now;
+        }
+        // A display may have been added, removed or moved. Listing them allocates, so not for
+        // every event.
+        if now >= next_screens {
+            router.set_edge(Edge::of(&screens.displays(), layout));
+            next_screens = now + SCREEN_CHECK;
         }
         if now >= next_ping {
             let t = now.duration_since(start).as_micros() as u64;

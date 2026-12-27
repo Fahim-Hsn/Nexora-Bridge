@@ -530,6 +530,7 @@ dependencies = [
  "nb-platform-mac",
  "nb-platform-win",
  "nb-protocol",
+ "proptest",
  "serde",
  "serde_json",
  "toml",

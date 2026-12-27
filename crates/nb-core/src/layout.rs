@@ -190,12 +190,28 @@ impl SharedLayout {
     }
 }
 
-/// The edge of this machine's desktop that touches the peer.
+/// Enough for eight displays in any arrangement. A fixed number, so that an [`Edge`] can be
+/// copied without allocating.
+const MAX_PARTS: usize = 16;
+
+/// A stretch of the edge that belongs to one display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Part {
+    /// Along the edge, `to` not included.
+    from: i32,
+    to: i32,
+    /// The outermost column (left, right) or row (top, bottom) of pixels.
+    line: i32,
+}
+
+/// The edge of this machine's desktop that touches the peer: its outline on that side. With
+/// displays of different sizes or heights it has steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Edge {
     side: Side,
-    /// The outermost column (left, right) or row (top, bottom) of pixels.
-    line: i32,
+    /// In order; only the first `count` are used.
+    parts: [Part; MAX_PARTS],
+    count: usize,
     /// Where the edge starts and how long it is, along itself.
     start: i32,
     len: i32,
@@ -204,31 +220,73 @@ pub struct Edge {
 }
 
 impl Edge {
-    /// The outer edge of the outermost display. `None` without displays.
+    /// The outline of all displays. `None` without displays.
     pub fn of(displays: &[Display], layout: impl Into<Layout>) -> Option<Self> {
         let layout = layout.into();
-        let right = |d: &Display| d.x + d.w as i32 - 1;
-        let bottom = |d: &Display| d.y + d.h as i32 - 1;
-        let all = displays.iter();
-        let (d, line) = match layout.peer_side {
-            Side::Left => all.min_by_key(|d| d.x).map(|d| (d, d.x)),
-            Side::Right => all.max_by_key(|d| right(d)).map(|d| (d, right(d))),
-            Side::Top => all.min_by_key(|d| d.y).map(|d| (d, d.y)),
-            Side::Bottom => all.max_by_key(|d| bottom(d)).map(|d| (d, bottom(d))),
-        }?;
-        let (start, len) = if layout.peer_side.is_vertical() {
-            (d.x, d.w)
-        } else {
-            (d.y, d.h)
-        };
+        let side = layout.peer_side;
+        // Each display as (from, to, line).
+        let spans: Vec<(i32, i32, i32)> = displays
+            .iter()
+            .filter(|d| d.w > 0 && d.h > 0)
+            .map(|d| {
+                let (right, bottom) = (d.x + d.w as i32, d.y + d.h as i32);
+                match side {
+                    Side::Left => (d.y, bottom, d.x),
+                    Side::Right => (d.y, bottom, right - 1),
+                    Side::Top => (d.x, right, d.y),
+                    Side::Bottom => (d.x, right, bottom - 1),
+                }
+            })
+            .collect();
+        // Between two neighboring ends the same display is the outermost one.
+        let mut ends: Vec<i32> = spans.iter().flat_map(|s| [s.0, s.1]).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let mut parts = [Part::default(); MAX_PARTS];
+        let mut count = 0;
+        for pair in ends.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let lines = spans
+                .iter()
+                .filter(|s| s.0 <= from && to <= s.1)
+                .map(|s| s.2);
+            let line = match side {
+                Side::Left | Side::Top => lines.min(),
+                Side::Right | Side::Bottom => lines.max(),
+            };
+            let Some(line) = line else {
+                continue; // A gap between displays.
+            };
+            match parts[..count].last_mut() {
+                Some(last) if last.line == line && last.to == from => last.to = to,
+                _ if count < MAX_PARTS => {
+                    parts[count] = Part { from, to, line };
+                    count += 1;
+                }
+                _ => break,
+            }
+        }
+        let start = parts[..count].first()?.from;
         Some(Self {
-            side: layout.peer_side,
-            line,
+            side,
+            parts,
+            count,
             start,
-            len: len as i32,
+            len: parts[..count].last()?.to - start,
             // Rounds towards zero, so that both computers get the same distance.
             shift: i32::from(layout.shift) * NORM_MAX / 1000,
         })
+    }
+
+    /// The part at a position along the edge, or the nearest one.
+    fn part(&self, along: i32) -> Part {
+        let distance = |p: &&Part| (p.from - along).max(along - (p.to - 1)).max(0);
+        let parts = &self.parts[..self.count];
+        parts
+            .iter()
+            .min_by_key(distance)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Splits a point or a movement into (across the edge, along it).
@@ -243,12 +301,13 @@ impl Edge {
     /// Is the cursor touching (or past) the part of the edge where the peer is?
     pub fn touches(&self, cursor: (i32, i32)) -> bool {
         let (across, along) = self.split(cursor);
+        let part = self.part(along);
         let reached = match self.side {
-            Side::Left | Side::Top => across <= self.line,
-            Side::Right | Side::Bottom => across >= self.line,
+            Side::Left | Side::Top => across <= part.line,
+            Side::Right | Side::Bottom => across >= part.line,
         };
         reached
-            && (self.start..self.start.saturating_add(self.len)).contains(&along)
+            && (part.from..part.to).contains(&along)
             && (0..=NORM_MAX).contains(&(self.normalize(along) - self.shift))
     }
 
@@ -295,9 +354,12 @@ impl Edge {
         // Rounded, so that a position survives the trip there and back.
         let along = (i64::from(pos.clamp(0, NORM_MAX)) * span + max / 2) / max;
         let along = self.start + along as i32;
+        let part = self.part(along);
+        // In a gap between displays there is nothing to stand on.
+        let along = along.clamp(part.from, part.to - 1);
         let across = match self.side {
-            Side::Left | Side::Top => self.line + inset,
-            Side::Right | Side::Bottom => self.line - inset,
+            Side::Left | Side::Top => part.line + inset,
+            Side::Right | Side::Bottom => part.line - inset,
         };
         if self.side.is_vertical() {
             (along, across)
@@ -348,14 +410,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_outermost_display_has_the_edge() {
+    fn the_edge_is_the_outline_of_all_displays() {
+        // A smaller display on the left of the main one, in the middle of its height.
         let d = [display(0, 0, 1920, 1080), display(-1280, 200, 1280, 720)];
         let left = Edge::of(&d, Side::Left).unwrap();
         assert!(left.touches((-1280, 300)));
         assert!(left.touches((-1283, 300)));
-        assert!(!left.touches((0, 300)));
-        // Above the leftmost display there is nothing to leave from.
-        assert!(!left.touches((-1280, 100)));
+        assert!(!left.touches((0, 300)), "the other display is there");
+        assert!(left.touches((0, 100)), "nothing is there");
+        assert!(!left.touches((1, 100)));
+        assert!(left.touches((0, 1079)));
 
         let right = Edge::of(&d, Side::Right).unwrap();
         assert!(right.touches((1919, 0)));
@@ -364,12 +428,59 @@ pub(crate) mod tests {
         let top = Edge::of(&d, Side::Top).unwrap();
         assert!(top.touches((5, 0)));
         assert!(!top.touches((5, 1)));
-        assert!(!top.touches((-5, 0)));
+        assert!(top.touches((-5, 200)));
+        assert!(!top.touches((-5, 201)));
         let bottom = Edge::of(&d, Side::Bottom).unwrap();
         assert!(bottom.touches((1919, 1079)));
         assert!(!bottom.touches((1919, 1078)));
+        assert!(bottom.touches((-1280, 919)));
         for side in SIDES {
             assert_eq!(Edge::of(&[], side), None);
+        }
+    }
+
+    #[test]
+    fn a_peer_above_two_displays_is_reached_from_both() {
+        let d = [display(0, 0, 1000, 800), display(1000, -100, 1000, 900)];
+        let edge = Edge::of(&d, Side::Top).unwrap();
+        assert_eq!(edge.to_peer((0, 0)), 0);
+        assert!((edge.to_peer((1000, -100)) - NORM_MAX / 2).abs() < 100);
+        assert_eq!(edge.to_peer((1999, -100)), NORM_MAX);
+        assert_eq!(edge.point(0, 10), (0, 10));
+        assert_eq!(edge.point(NORM_MAX, 10), (1999, -90));
+        // Displays of the same height make one straight edge.
+        let d = [display(0, 0, 1000, 800), display(1000, 0, 1000, 800)];
+        assert_eq!(Edge::of(&d, Side::Top).unwrap().count, 1);
+    }
+
+    #[test]
+    fn a_gap_between_displays_is_never_entered() {
+        let d = [display(0, 0, 100, 100), display(200, 0, 100, 100)];
+        let edge = Edge::of(&d, Side::Top).unwrap();
+        assert!(!edge.touches((150, 0)));
+        for pos in (0..=NORM_MAX).step_by(97) {
+            let (x, _) = edge.point(pos, 0);
+            assert!((0..100).contains(&x) || (200..300).contains(&x), "{x}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever the arrangement, the cursor enters on a display, at the edge, and can
+        /// leave again from where it entered.
+        #[test]
+        fn every_entry_is_on_a_display(
+            rects in proptest::collection::vec((-3000i32..3000, -3000i32..3000, 1u32..3000, 1u32..3000), 1..6),
+            pos in 0..=NORM_MAX,
+            side in 0usize..4,
+        ) {
+            let d: Vec<_> = rects.iter().map(|r| display(r.0, r.1, r.2, r.3)).collect();
+            let edge = Edge::of(&d, SIDES[side]).unwrap();
+            let (x, y) = edge.point(pos, 0);
+            let on_a_display = d.iter().any(|d| {
+                (d.x..d.x + d.w as i32).contains(&x) && (d.y..d.y + d.h as i32).contains(&y)
+            });
+            proptest::prop_assert!(on_a_display);
+            proptest::prop_assert!(edge.touches((x, y)));
         }
     }
 

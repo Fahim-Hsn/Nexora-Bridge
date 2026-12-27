@@ -139,7 +139,7 @@ No params. Result:
 
 - `peer_side`: where the other computer is, seen from this one: `"left"`, `"right"`, `"top"` (above) or `"bottom"` (below).
 - `shift`: how far the other computer is shifted along that edge, down or to the right, in thousandths of the edge, from -900 to 900. The two edges count as equally long, so at 0 they line up whole and at 500 the lower (or right) half of this edge touches the first half of the other. The cursor crosses only where they touch.
-- `local`: this computer's displays in the OS's own units: points on macOS (`scale` 2.0 means two pixels per point), physical pixels on Windows (`scale` is the DPI setting, for information). `peer`: the other computer's, in its units. No message carries them yet, so it is `[]` in v0.6; they come with multi-monitor layouts in v1.0.
+- `local`: this computer's displays in the OS's own units: points on macOS (`scale` 2.0 means two pixels per point), physical pixels on Windows (`scale` is the DPI setting, for information). `peer`: the other computer's, in its units. Always `[]`: no message between the computers carries them, because positions along an edge are fractions of it and neither side needs the other's displays.
 
 ### layout.set
 
