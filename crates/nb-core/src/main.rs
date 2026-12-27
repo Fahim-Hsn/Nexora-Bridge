@@ -7,7 +7,7 @@ mod platform;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use args::Mode;
@@ -26,6 +26,9 @@ use nb_net::{
 };
 use nb_platform::{InputInjector, ScreenInfo};
 
+/// An error after this long is worth a report with the last events.
+const STARTUP: Duration = Duration::from_secs(10);
+
 fn main() -> anyhow::Result<()> {
     let args = match args::parse(std::env::args().skip(1)) {
         Ok(Some(args)) => args,
@@ -38,12 +41,17 @@ fn main() -> anyhow::Result<()> {
 
     let logs = logs::init(nb_core::config::dir().map(|dir| dir.join("logs")))?;
     logs.dump_on_panic();
+    let start = Instant::now();
     let result = run(args);
     match &result {
         Ok(()) => tracing::info!("stopped"),
         Err(e) => {
             tracing::error!("stopped: {e:#}");
-            logs.dump(&format!("{e:?}"));
+            // A daemon that could not start (port taken, mistake in config.toml) has said
+            // everything in the log; when the window tries again it would fill the folder.
+            if start.elapsed() > STARTUP {
+                logs.dump(&format!("{e:?}"));
+            }
         }
     }
     result
