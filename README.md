@@ -49,6 +49,7 @@ The **Health** page checks the usual causes and can export a support bundle. It 
 | The cursor does not cross | On the Layout page the two edges must touch where you cross |
 | The mouse jumps or gets stuck at the edge | Quit Barrier, Synergy, Input Leap or Deskflow |
 | The Mac window says "One permission first" | Turn on `nexora-bridge-daemon` under Privacy & Security → Accessibility |
+| You want to turn Accessibility off on the Mac | Press **Stop** in the window first. Taking it away while the bridge runs may freeze the Mac |
 | The bridge is not running | Press **Start** in the window; if it stops again, the log says why: `%APPDATA%\NexoraBridge\logs` on Windows, `~/Library/Application Support/NexoraBridge/logs` on the Mac |
 
 To remove it from Windows, use **Settings → Apps**. That also removes the autostart and the firewall rule. On the Mac, see [packaging/macos/README.md](packaging/macos/README.md#removing-it).

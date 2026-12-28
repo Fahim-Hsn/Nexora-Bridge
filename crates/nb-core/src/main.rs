@@ -43,6 +43,11 @@ fn main() -> anyhow::Result<()> {
     logs.dump_on_panic();
     let start = Instant::now();
     let result = run(args);
+    if PERMISSION_LOST.load(Ordering::SeqCst) {
+        tracing::warn!("stopped without the Accessibility permission; the next start waits for it");
+        // Not a success, or launchd would not start the daemon again.
+        anyhow::bail!("the Accessibility permission was taken away");
+    }
     match &result {
         Ok(()) => tracing::info!("stopped"),
         Err(e) => {
@@ -471,36 +476,36 @@ fn watch_power(link: Arc<Link>) -> Option<Box<dyn std::any::Any>> {
 }
 
 /// How often to ask macOS whether the Accessibility permission is still there.
-const PERMISSION_POLL: Duration = Duration::from_secs(10);
+const PERMISSION_POLL: Duration = Duration::from_secs(1);
 
-/// Notice when the permission to capture and inject is taken away while the daemon runs:
-/// the grab would stop working with the cursor still hidden. On a thread of its own, so the
-/// question never waits on the input path. Only macOS can take it away.
+/// How long the daemon may take to stop after it has lost the permission.
+const PERMISSION_STOP: Duration = Duration::from_secs(2);
+
+/// Set when the daemon ends because the permission was taken away.
+static PERMISSION_LOST: AtomicBool = AtomicBool::new(false);
+
+/// End the daemon when the permission to capture and inject is taken away while it runs. An
+/// event tap without the permission can hold up all input of the Mac, and macOS removes it at
+/// the latest with its process. launchd starts the daemon again, which then waits for the
+/// permission (`wait_for_permission`). On a thread of its own, so the question never waits on
+/// the input path. Only macOS can take it away.
 fn watch_permission(link: Arc<Link>) {
     if !cfg!(target_os = "macos") {
         return;
     }
     let watch = move || {
-        let mut allowed = platform::input_allowed();
-        loop {
+        while platform::input_allowed() {
             std::thread::sleep(PERMISSION_POLL);
-            let now = platform::input_allowed();
-            if now == allowed {
-                continue;
-            }
-            allowed = now;
-            if now {
-                tracing::info!(
-                    "the Accessibility permission is back; restart the daemon if input does not work"
-                );
-            } else {
-                tracing::warn!(
-                    "the Accessibility permission was taken away: control returns to this \
-                     computer, and input from the other one is ignored by macOS"
-                );
-                link.permission_lost.fetch_add(1, Ordering::SeqCst);
-            }
         }
+        PERMISSION_LOST.store(true, Ordering::SeqCst);
+        // Control returns to this computer.
+        link.permission_lost.fetch_add(1, Ordering::SeqCst);
+        link.waker.wake();
+        stop_flag().store(true, Ordering::Relaxed);
+        tracing::warn!("the Accessibility permission was taken away: stopping");
+        std::thread::sleep(PERMISSION_STOP);
+        // Still here: a thread hangs, perhaps in a call to macOS.
+        std::process::exit(1);
     };
     if let Err(e) = std::thread::Builder::new()
         .name("permission-watch".into())
