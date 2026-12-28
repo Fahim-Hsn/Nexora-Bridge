@@ -12,6 +12,9 @@ use crate::ipc::Ipc;
 
 pub const LABEL: &str = "com.nexora.bridge.daemon";
 
+/// The app's bundle identifier, `identifier` in tauri.conf.json.
+const APP_ID: &str = "dev.nexora.bridge";
+
 extern "C" {
     fn getuid() -> u32;
 }
@@ -51,6 +54,11 @@ fn target() -> String {
 
 /// The agent's description. `KeepAlive` with `SuccessfulExit = false`: a crash or a failed
 /// start (exit code other than 0) is restarted, a stop from the window (exit code 0) is not.
+///
+/// `AssociatedBundleIdentifiers` makes the app the responsible code of the daemon: macOS
+/// asks for the Local Network permission once for the app and keeps it with the app.
+/// Without it, macOS judged the ad-hoc signed daemon by itself, did not ask, and refused
+/// every packet with "No route to host" (Apple TN3179, docs/DECISIONS.md 2026-12-28).
 pub fn plist(daemon: &Path) -> String {
     let daemon = xml_escape(&daemon.to_string_lossy());
     format!(
@@ -60,6 +68,10 @@ pub fn plist(daemon: &Path) -> String {
 <dict>
     <key>Label</key>
     <string>{LABEL}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{APP_ID}</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
         <string>{daemon}</string>
@@ -106,6 +118,11 @@ pub fn ensure_installed() -> io::Result<bool> {
         if loaded() {
             // The old path must go before the new one can be loaded under the same label.
             let _ = launchctl(&["bootout", &target()]);
+            // launchctl returns before the job is gone, and a bootstrap until then fails.
+            let end = Instant::now() + Duration::from_secs(5);
+            while loaded() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -115,9 +132,30 @@ pub fn ensure_installed() -> io::Result<bool> {
     if !loaded() {
         // SAFETY: as in `target`.
         let domain = format!("gui/{}", unsafe { getuid() });
-        launchctl(&["bootstrap", &domain, &path.to_string_lossy()])?;
+        let path = path.to_string_lossy();
+        // Can still fail for a moment after a bootout ("Input/output error").
+        let mut tries = 0;
+        while let Err(e) = launchctl(&["bootstrap", &domain, &path]) {
+            tries += 1;
+            if tries == 5 {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
     Ok(true)
+}
+
+/// Was the agent written for another place of the app, or by an older version? Then the
+/// daemon that runs is not this bundle's, and only a restart through `ensure_installed`
+/// fixes that.
+pub fn outdated() -> bool {
+    let Some(daemon) = bundled_daemon() else {
+        return false;
+    };
+    plist_path().is_ok_and(|path| {
+        std::fs::read_to_string(path).ok().as_deref() != Some(plist(&daemon).as_str())
+    })
 }
 
 /// Is the agent known to launchd (running or not)?
@@ -193,6 +231,15 @@ mod tests {
         assert!(text.contains("<string>--link</string>"));
         assert!(text.contains("<key>SuccessfulExit</key>\n        <false/>"));
         assert!(text.contains(&format!("<string>{LABEL}</string>")));
+        assert!(text.contains(&format!(
+            "<key>AssociatedBundleIdentifiers</key>\n    <array>\n        <string>{APP_ID}</string>"
+        )));
+    }
+
+    #[test]
+    fn the_app_id_is_the_bundle_identifier() {
+        let conf = include_str!("../tauri.conf.json");
+        assert!(conf.contains(&format!("\"identifier\": \"{APP_ID}\"")));
     }
 
     #[test]
