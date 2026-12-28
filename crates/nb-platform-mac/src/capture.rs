@@ -6,7 +6,7 @@ use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use core_foundation::base::TCFType;
 use core_foundation::runloop::{kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoop};
@@ -216,7 +216,6 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
     let _ = ready.send(Ok(run_loop));
 
     let mut wait = IDLE;
-    let mut trust = TrustLook::new();
     while !state.shared.stop.load(Ordering::SeqCst) {
         // SAFETY: reads a constant of CoreFoundation.
         CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, wait, false);
@@ -226,7 +225,12 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
         // SAFETY: the port belongs to `tap`, which lives until the end of this function.
         let off = !unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) };
         let tap_off = said_off || off;
-        match next_step(tap_off, trust.trusted(tap_off)) {
+        // Asking takes about 10 ms (a request to macOS each time), too long for every turn
+        // of this thread, which all input waits for. A lost permission while the tap is on
+        // is noticed by the daemon, which then ends; here it is asked before the tap is
+        // switched on again, so a tap is never switched on without it.
+        let trusted = !tap_off || crate::accessibility_granted();
+        match next_step(tap_off, trusted) {
             Step::Go => {}
             Step::Enable => {
                 tap.enable();
@@ -279,35 +283,6 @@ fn next_step(tap_off: bool, trusted: bool) -> Step {
         (false, _) => Step::Leave,
         (true, true) => Step::Enable,
         (true, false) => Step::Go,
-    }
-}
-
-/// How often the trust is asked for while nothing seems wrong.
-const TRUST_LOOK: Duration = Duration::from_secs(1);
-
-/// Asks [`crate::accessibility_granted`] at most once per [`TRUST_LOOK`], and always when
-/// the tap was switched off, so that a tap is never switched on again for a process that
-/// macOS no longer trusts.
-struct TrustLook {
-    last: Option<Instant>,
-    trusted: bool,
-}
-
-impl TrustLook {
-    fn new() -> Self {
-        Self {
-            last: None,
-            trusted: true,
-        }
-    }
-
-    fn trusted(&mut self, now_please: bool) -> bool {
-        let due = self.last.is_none_or(|at| at.elapsed() >= TRUST_LOOK);
-        if now_please || due {
-            self.trusted = crate::accessibility_granted();
-            self.last = Some(Instant::now());
-        }
-        self.trusted
     }
 }
 
@@ -710,14 +685,15 @@ mod tests {
     }
 
     #[test]
-    fn the_trust_is_cheap_to_ask() {
-        let start = Instant::now();
-        for _ in 0..100 {
+    fn asking_for_the_trust_takes_a_request_each_time() {
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
             let _ = crate::accessibility_granted();
         }
-        let each = start.elapsed() / 100;
-        eprintln!("AXIsProcessTrusted takes {each:?}");
-        assert!(each < Duration::from_millis(5));
+        let each = start.elapsed() / 10;
+        eprintln!("asking for the trust takes {each:?}");
+        // Too slow for the capture thread's every turn, fine where it is used.
+        assert!(each < Duration::from_millis(100));
     }
 
     #[test]

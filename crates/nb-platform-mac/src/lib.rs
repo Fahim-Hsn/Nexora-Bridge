@@ -24,18 +24,28 @@ pub use secrets::MacSecretStore;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(
         options: core_foundation_sys::dictionary::CFDictionaryRef,
     ) -> u8;
     static kAXTrustedCheckOptionPrompt: core_foundation_sys::string::CFStringRef;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightPostEventAccess() -> bool;
+}
+
 /// Has the user allowed this process (or the terminal that runs it) to control the
 /// computer? Without it macOS silently ignores injected events.
+///
+/// Asks macOS every time. `AXIsProcessTrusted` asks only once per process and then keeps
+/// the answer until a distributed notification arrives, which macOS delivers only to the
+/// main thread's run loop; the daemon runs none, so it would never see a change (checked in
+/// the unified log: one TCC request for many calls). `CGPreflightPostEventAccess` sends
+/// its request on each call and is answered by the same Accessibility switch.
 pub fn accessibility_granted() -> bool {
-    // SAFETY: takes no arguments, has no preconditions and only reads process state.
-    unsafe { AXIsProcessTrusted() != 0 }
+    // SAFETY: takes no arguments, has no preconditions and only asks macOS.
+    unsafe { CGPreflightPostEventAccess() }
 }
 
 /// Like [`accessibility_granted`], but if it is not granted, macOS shows its own dialog that
