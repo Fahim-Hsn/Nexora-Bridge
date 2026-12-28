@@ -97,6 +97,9 @@ pub fn run(
                 perform(a, net, capture)
             });
         }
+        router.set_screen_locked(link.screen_locked.load(Ordering::SeqCst), &mut |a| {
+            perform(a, net, capture)
+        });
         if resumes.changed(&link.resumes) {
             tracing::info!("this computer woke up; connecting again");
             // The old connection may look alive, because some clocks stop during sleep.

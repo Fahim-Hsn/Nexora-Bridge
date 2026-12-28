@@ -42,6 +42,8 @@ pub enum ReturnReason {
     Shutdown,
     /// This computer goes to sleep.
     Suspend,
+    /// The user has to be able to unlock this computer with its own mouse and keyboard.
+    ScreenLocked,
     /// The OS took away the permission to capture input, so the grab may no longer work.
     PermissionLost,
     /// The user asked for it in the UI.
@@ -87,6 +89,8 @@ pub struct Router {
     hold_until: Option<Instant>,
     /// The user locked the cursor to this machine; the return hotkeys still work.
     locked: bool,
+    /// The lock screen is shown here.
+    screen_locked: bool,
 }
 
 impl Router {
@@ -113,6 +117,7 @@ impl Router {
             returned: None,
             hold_until: None,
             locked: false,
+            screen_locked: false,
         }
     }
 
@@ -129,6 +134,15 @@ impl Router {
     /// While locked, the cursor does not cross the edge.
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
+    }
+
+    /// While the lock screen is shown, this machine's input stays here: it does not follow the
+    /// cursor to the peer.
+    pub fn set_screen_locked(&mut self, locked: bool, out: Out) {
+        if locked && !self.screen_locked {
+            self.return_home(ReturnReason::ScreenLocked, out);
+        }
+        self.screen_locked = locked;
     }
 
     /// Hand control to the peer without crossing the edge, as the UI asks. The cursor enters
@@ -167,7 +181,10 @@ impl Router {
             return;
         }
         self.join = false;
-        if self.remote || self.visit.is_some() || !self.peer_alive || self.locked {
+        if self.remote || self.visit.is_some() || !self.peer_alive {
+            return;
+        }
+        if self.locked || self.screen_locked {
             return;
         }
         self.start(true);
@@ -794,6 +811,20 @@ mod tests {
         r.router.set_locked(true);
         r.router.peer_has_cursor();
         assert_eq!(join(&mut r), []);
+    }
+
+    #[test]
+    fn the_lock_screen_gets_the_input_of_its_own_machine() {
+        let mut r = Rig::remote();
+        let mut v = Vec::new();
+        r.router.set_screen_locked(true, &mut |a| v.push(a));
+        assert_eq!(v, home_actions(), "the cursor is not taken along");
+        r.router.peer_has_cursor();
+        r.router.try_join(&mut |_| unreachable!());
+        r.router.set_screen_locked(false, &mut |_| unreachable!());
+        r.router.peer_has_cursor();
+        r.router.try_join(&mut |_| {});
+        assert!(r.router.is_joined());
     }
 
     #[test]

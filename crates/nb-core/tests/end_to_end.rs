@@ -14,7 +14,7 @@ use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
 use nb_net::{Allow, Identity, QuicReceiver, QuicSender, Trust};
-use nb_platform::{Button, RawEvent};
+use nb_platform::{Button, PowerEvent, RawEvent};
 
 #[test]
 fn switch_click_and_lose_the_peer() {
@@ -330,6 +330,10 @@ fn sleep_a_lost_permission_and_a_new_monitor() {
             // The sender's loop wakes at least with every heartbeat.
             assert!(since.elapsed() < Duration::from_secs(1), "{what}");
         }
+        switch();
+        link.power(PowerEvent::ScreenLocked);
+        wait_for("the lock screen", || !fake.is_grabbed());
+        link.power(PowerEvent::ScreenUnlocked);
 
         // A second monitor on the left takes over the edge.
         fake.second.store(true, Ordering::SeqCst);

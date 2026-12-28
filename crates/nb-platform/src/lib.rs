@@ -53,11 +53,15 @@ pub enum RawEvent {
     },
 }
 
-/// The computer goes to sleep or has woken up.
+/// The computer goes to sleep or has woken up, or its lock screen comes or goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
     Suspend,
     Resume,
+    /// Only where a capture would keep the user from unlocking the screen. On Windows the lock
+    /// screen has input of its own.
+    ScreenLocked,
+    ScreenUnlocked,
 }
 
 pub trait InputCapture: Send {

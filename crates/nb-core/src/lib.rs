@@ -53,6 +53,8 @@ pub struct Link {
     /// Count how often this computer went to sleep and woke up.
     pub suspends: AtomicU32,
     pub resumes: AtomicU32,
+    /// This computer shows its lock screen.
+    pub screen_locked: AtomicBool,
     /// Counts how often the OS took away the permission to capture and inject.
     pub permission_lost: AtomicU32,
     /// Set when the clipboard is synced.
@@ -143,13 +145,19 @@ impl Link {
         Switch::from_u8(self.switch.swap(0, Ordering::SeqCst))
     }
 
-    /// For the platform's power notifications. Only counts, so it never blocks.
+    /// For the platform's power notifications. Never blocks.
     pub fn power(&self, event: PowerEvent) {
-        let count = match event {
-            PowerEvent::Suspend => &self.suspends,
-            PowerEvent::Resume => &self.resumes,
-        };
-        count.fetch_add(1, Ordering::SeqCst);
+        match event {
+            PowerEvent::Suspend => {
+                self.suspends.fetch_add(1, Ordering::SeqCst);
+            }
+            PowerEvent::Resume => {
+                self.resumes.fetch_add(1, Ordering::SeqCst);
+            }
+            PowerEvent::ScreenLocked => self.screen_locked.store(true, Ordering::SeqCst),
+            PowerEvent::ScreenUnlocked => self.screen_locked.store(false, Ordering::SeqCst),
+        }
+        self.waker.wake();
     }
 }
 

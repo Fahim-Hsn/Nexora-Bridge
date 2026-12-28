@@ -329,6 +329,7 @@ A computer with several displays counts as one block, and its edge is the outlin
 - When the mouse of the computer with the cursor pushes over the edge, it sends `Enter` at once; the other side sees that it is being controlled and ends its own grab.
 - When neither controls the other (just connected, after sleep), the first mouse that moves sends `Here`.
 - A return hotkey brings the cursor to the computer where it is pressed. A computer whose cursor is locked does not join.
+- While a computer shows its lock screen (`PowerEvent::ScreenLocked`, reported by macOS), it keeps its own input, so that the user can log in there. On Windows the lock screen has input of its own.
 
 **Hotkeys (configurable)**
 
