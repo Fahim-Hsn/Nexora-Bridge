@@ -26,7 +26,7 @@ Install it on both computers, in the same version. Both must be on the same netw
 1. Open `Nexora Bridge_1.0.0_aarch64.dmg` (Apple silicon) or `_x64.dmg` (Intel) and drag **Nexora Bridge** to Applications.
 2. The app is not signed yet, so macOS refuses it the first time: right-click it, choose **Open**, then **Open** again. On a recent macOS, go to **System Settings → Privacy & Security** and press **Open Anyway** instead.
 3. Open it. It starts the bridge and from then on starts it whenever you log in.
-4. macOS asks for **Accessibility** for `nexora-bridge-daemon`. Turn it on in **System Settings → Privacy & Security → Accessibility**; the window shows the steps and goes on by itself. After each update, remove the old entry and allow it again (this stops once the app is signed).
+4. macOS asks for **Accessibility** for `nexora-bridge-daemon`. Turn it on in **System Settings → Privacy & Security → Accessibility**; the window shows the steps and goes on by itself. After each update the window asks again: wait until it does, then remove the old entry and allow the new one (this stops once the app is signed).
 5. macOS asks whether **Nexora Bridge** may find devices on your local network: press **Allow**. Without it the computers do not find each other. If you missed the question, turn **Nexora Bridge** on in **System Settings → Privacy & Security → Local Network**, then press **Restart** in the window. Keep only one copy of the app.
 
 ## Use
@@ -49,7 +49,7 @@ The **Health** page checks the usual causes and can export a support bundle. It 
 | The cursor does not cross | On the Layout page the two edges must touch where you cross |
 | The mouse jumps or gets stuck at the edge | Quit Barrier, Synergy, Input Leap or Deskflow |
 | The Mac window says "One permission first" | Turn on `nexora-bridge-daemon` under Privacy & Security → Accessibility |
-| You want to turn Accessibility off on the Mac | Press **Stop** in the window first. Taking it away while the bridge runs may freeze the Mac |
+| You want to turn Accessibility off on the Mac, or remove the entry from the list | Press **Stop** in the window first. Taking the permission away while the bridge runs may freeze the Mac |
 | The bridge is not running | Press **Start** in the window; if it stops again, the log says why: `%APPDATA%\NexoraBridge\logs` on Windows, `~/Library/Application Support/NexoraBridge/logs` on the Mac |
 
 To remove it from Windows, use **Settings → Apps**. That also removes the autostart and the firewall rule. On the Mac, see [packaging/macos/README.md](packaging/macos/README.md#removing-it).
