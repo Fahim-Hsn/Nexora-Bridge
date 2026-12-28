@@ -1,6 +1,10 @@
 //! Sleep and wake-up notifications from IOKit (`IORegisterForSystemPower`). A plain C API:
 //! no AppKit and no window. The notifications arrive on a thread of our own, inside its
 //! run loop.
+//!
+//! The lock screen is looked at once a second on the same thread. macOS announces it only in
+//! the distributed notification center, which delivers on the main thread's run loop; the
+//! daemon's main thread does not run one.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -9,7 +13,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use core_foundation::base::TCFType;
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::CFDictionary;
 use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource};
+use core_foundation::string::CFString;
+use core_foundation_sys::dictionary::CFDictionaryRef;
 use core_foundation_sys::runloop::CFRunLoopSourceRef;
 use crossbeam_channel::bounded;
 use nb_platform::{PlatformError, PowerEvent, Result};
@@ -24,7 +32,8 @@ const CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
 const SYSTEM_WILL_SLEEP: u32 = 0xE000_0280;
 const SYSTEM_HAS_POWERED_ON: u32 = 0xE000_0300;
 
-/// Longest sleep of the run loop; `drop` also stops it at once.
+/// Longest sleep of the run loop, and so how late a locked screen is seen; `drop` also stops
+/// it at once.
 const IDLE: Duration = Duration::from_secs(1);
 
 #[link(name = "IOKit", kind = "framework")]
@@ -40,6 +49,11 @@ extern "C" {
     fn IOServiceClose(connect: IoConnect) -> i32;
     fn IONotificationPortGetRunLoopSource(port: NotificationPort) -> CFRunLoopSourceRef;
     fn IONotificationPortDestroy(port: NotificationPort);
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
 }
 
 /// What the IOKit callback needs. Lives on the watch thread's stack for as long as the
@@ -59,7 +73,8 @@ pub struct MacPowerWatch {
 
 impl MacPowerWatch {
     /// `callback` runs on the watch thread and must return quickly: macOS waits for the
-    /// answer before it goes to sleep.
+    /// answer before it goes to sleep. If the screen is locked already, it gets
+    /// `ScreenLocked` at once.
     pub fn start(callback: Callback) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready) = bounded(1);
@@ -132,7 +147,11 @@ fn run(
     run_loop.add_source(&source, mode);
     let _ = ready.send(Ok(run_loop.clone()));
 
+    let mut screen = Screen::default();
     while !stop.load(Ordering::SeqCst) {
+        if let Some(event) = screen.look(screen_is_locked()) {
+            (context.callback)(event);
+        }
         CFRunLoop::run_in_mode(mode, IDLE, false);
     }
 
@@ -173,6 +192,46 @@ extern "C" fn notified(
     }
 }
 
+/// Turns the state of the lock screen into events. Starts unlocked, so a daemon that starts
+/// behind the lock screen, for example when launchd restarts it, reports it too.
+#[derive(Default)]
+struct Screen {
+    locked: bool,
+}
+
+impl Screen {
+    fn look(&mut self, locked: bool) -> Option<PowerEvent> {
+        if locked == self.locked {
+            return None;
+        }
+        self.locked = locked;
+        Some(if locked {
+            PowerEvent::ScreenLocked
+        } else {
+            PowerEvent::ScreenUnlocked
+        })
+    }
+}
+
+/// Whether the lock screen covers the user's session now.
+fn screen_is_locked() -> bool {
+    // SAFETY: no arguments; returns a new dictionary, or null outside a window server
+    // session.
+    let session = unsafe { CGSessionCopyCurrentDictionary() };
+    if session.is_null() {
+        return false;
+    }
+    // SAFETY: `session` is a valid dictionary that we own (create rule); the wrapper
+    // releases it.
+    let session: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(session) };
+    let key = CFString::from_static_string("CGSSessionScreenIsLocked");
+    // The key is there only while the screen is locked.
+    session.find(key.as_CFTypeRef()).is_some_and(|value| {
+        // SAFETY: the value of this key is a CFBoolean, kept alive by the dictionary.
+        bool::from(unsafe { CFBoolean::wrap_under_get_rule((*value).cast()) })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +243,26 @@ mod tests {
         let started = std::time::Instant::now();
         drop(watch);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_changes_of_the_lock_screen_are_reported() {
+        let mut screen = Screen::default();
+        assert_eq!(screen.look(false), None);
+        assert_eq!(screen.look(true), Some(PowerEvent::ScreenLocked));
+        assert_eq!(screen.look(true), None);
+        assert_eq!(screen.look(false), Some(PowerEvent::ScreenUnlocked));
+        assert_eq!(screen.look(false), None);
+    }
+
+    #[test]
+    fn a_daemon_started_behind_the_lock_screen_reports_it() {
+        assert_eq!(Screen::default().look(true), Some(PowerEvent::ScreenLocked));
+    }
+
+    #[test]
+    fn the_lock_screen_can_be_read() {
+        // The tests run in an unlocked session; this checks the call and the key.
+        assert!(!screen_is_locked());
     }
 }
