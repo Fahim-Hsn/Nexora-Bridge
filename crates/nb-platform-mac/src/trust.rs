@@ -1,8 +1,7 @@
 //! Whether macOS trusts the daemon with Accessibility, asked in a fresh child process.
 //!
-//! Inside a process macOS answers the question once and then keeps the answer: both
-//! `AXIsProcessTrusted` and `CGPreflightPostEventAccess` reach tccd only the first time
-//! (checked in the unified log). The cached answer is cleared by a notification that only a
+//! Inside a process macOS answers the question once and then keeps the answer:
+//! `AXIsProcessTrusted` reaches tccd only the first time (checked in the unified log). The cached answer is cleared by a notification that only a
 //! main-thread run loop receives, and the daemon's main thread runs none. So a daemon that
 //! waits would never see the switch go on, and one that runs would never see it go off. A
 //! child of the daemon has no cache, and macOS judges it by the same entry, because it
@@ -24,9 +23,9 @@ const POLL: Duration = Duration::from_millis(5);
 /// would just run again, so it is asked in this process instead.
 const DAEMON: &str = "nexora-bridge-daemon";
 
-#[link(name = "CoreGraphics", kind = "framework")]
+#[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn CGPreflightPostEventAccess() -> bool;
+    fn AXIsProcessTrusted() -> u8;
 }
 
 /// What the child said.
@@ -65,9 +64,11 @@ pub fn answer_if_asked() {
     }
 }
 
+/// The Accessibility switch itself. `CGPreflightPostEventAccess` asks for a different
+/// service (kTCCServicePostEvent), which that switch does not grant.
 fn in_this_process() -> bool {
     // SAFETY: takes no arguments, has no preconditions and only asks macOS.
-    unsafe { CGPreflightPostEventAccess() }
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 /// Does macOS trust this program with Accessibility now? Takes a few milliseconds (a child
