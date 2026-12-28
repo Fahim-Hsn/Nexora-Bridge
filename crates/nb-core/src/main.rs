@@ -24,7 +24,7 @@ use nb_core::{clipboard, ipc, logs, sender, Link};
 use nb_net::{
     Allow, Announcement, Cancel, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust,
 };
-use nb_platform::{InputInjector, ScreenInfo};
+use nb_platform::{InputInjector, PowerEvent, ScreenInfo};
 
 /// An error after this long is worth a report with the last events.
 const STARTUP: Duration = Duration::from_secs(10);
@@ -453,7 +453,19 @@ fn serve_ui(
 
 /// Without it the heartbeat still notices the sleep, only later.
 fn watch_power(link: Arc<Link>) -> Option<Box<dyn std::any::Any>> {
-    platform::watch_power(Box::new(move |event| link.power(event)))
+    let watch = platform::watch_power(Box::new(move |event| {
+        link.power(event);
+        // The log only queues the line, so the thread that watches is not held up.
+        match event {
+            PowerEvent::ScreenLocked => {
+                tracing::info!("the lock screen is on; this computer keeps its own input")
+            }
+            PowerEvent::ScreenUnlocked => tracing::info!("the lock screen is off"),
+            PowerEvent::Suspend | PowerEvent::Resume => {}
+        }
+    }));
+    watch
+        .inspect(|_| tracing::info!("watching for sleep and wake-up"))
         .inspect_err(|e| tracing::warn!("sleep and wake-up are not noticed: {e}"))
         .ok()
 }
