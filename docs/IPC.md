@@ -183,7 +183,7 @@ Params: `{"path": "<folder>"}`. Writes `nexora-bridge-diag-<date>-<time>.zip` (U
 
 ### control.switch
 
-Params: `{"to": "peer"}` or `{"to": "local"}`. Moves control as if the cursor had crossed the edge, or as a return hotkey does. To the peer it does nothing while a button is held. Result: `{"ok": true}`. Errors: `invalid_params`, `not_paired` (this daemon does not control another computer), `peer_unreachable` (the session is not connected).
+Params: `{"to": "peer"}` or `{"to": "local"}`. Moves the cursor as if it had crossed the edge, or as a return hotkey does; nothing happens if it is there already. To the peer it does nothing while a button is held. Result: `{"ok": true}`. Errors: `invalid_params`, `not_paired` (this daemon does not control another computer), `peer_unreachable` (the session is not connected).
 
 ### control.lock
 

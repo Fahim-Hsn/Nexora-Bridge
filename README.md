@@ -4,7 +4,7 @@ One keyboard and one mouse for a Windows PC and a Mac on the same network. Move 
 
 <img src="docs/ui/layout-dark.png" width="260" alt="The Layout page: the other computer placed next to this one">
 
-- Works in both directions: either computer can control the other.
+- One cursor for both computers. Every mouse, trackpad and keyboard works where the cursor is; the other screen hides its own.
 - The other computer can be on the left, right, above or below, also shifted along the edge.
 - Text and images you copy cross with the cursor.
 - Encrypted. Only computers you paired by comparing a 6-digit code can connect.
@@ -33,7 +33,7 @@ Install it on both computers, in the same version. Both must be on the same netw
 1. Open Nexora Bridge on both computers. On the **Devices** page of each, press **Pair** next to the other computer.
 2. Both show a 6-digit code. If the codes are the same, confirm on both.
 3. On the **Layout** page, drag the other computer to where it really stands.
-4. Move the cursor over that edge. To come back, move it back over the edge, or press `Ctrl+Alt+Home` or `Ctrl+Alt+Esc` (`Ctrl+Option+Esc` on the Mac).
+4. Move the cursor over that edge. To come back, move it back over the edge, or press `Ctrl+Alt+Home` or `Ctrl+Alt+Esc` (`Ctrl+Option+Esc` on the Mac): the cursor comes to the computer whose keyboard you press.
 
 Closing the window leaves the bridge running. The tray icon has **Stop the bridge**. More settings: [docs/CONFIG.md](docs/CONFIG.md).
 

@@ -1,6 +1,7 @@
 //! Windows platform layer. Compiles to an empty crate on other OSes.
 #![cfg(windows)]
 
+mod blank;
 mod capture;
 mod clipboard;
 mod dib;

@@ -176,7 +176,7 @@ pub trait Permissions { fn check(&self) -> Vec<PermStatus>; fn open_settings(&se
 | Keyboard capture | `SetWindowsHookExW(WH_KEYBOARD_LL)` | `CGEventTapCreate` (keyDown, keyUp, flagsChanged) |
 | Mouse capture | `WH_MOUSE_LL` + Raw Input (`WM_INPUT`) for relative deltas | `CGEventTap`, `kCGMouseEventDeltaX/Y` fields |
 | Blocking local events (grab) | return `1` from the hook | return `NULL` from the tap callback |
-| Holding the cursor in remote mode | The hook swallows every movement; the cursor is never moved during a grab (DECISIONS 2026-12-26) | `CGAssociateMouseAndMouseCursorPosition(false)` + hide the cursor |
+| Holding the cursor in remote mode | The hook swallows every movement; the cursor is never moved during a grab (DECISIONS 2026-12-26); a tiny window under it hides it | `CGAssociateMouseAndMouseCursorPosition(false)` + hide the cursor |
 | Keyboard inject | `SendInput` + `KEYEVENTF_SCANCODE` | `CGEventCreateKeyboardEvent` + `CGEventPost(kCGHIDEventTap)` |
 | Mouse inject | `SendInput` (`MOUSEEVENTF_MOVE` / `ABSOLUTE`) | `CGEventCreateMouseEvent`, `CGWarpMouseCursorPosition` |
 | Scroll | `MOUSEEVENTF_WHEEL` / `HWHEEL` (120 = one notch) | `CGEventCreateScrollWheelEvent2` (pixel unit) |
@@ -213,6 +213,8 @@ pub enum Msg {
     ScreensChanged { displays: Vec<Display> },
     Ping { t: u64 }, Pong { t: u64 },
     Layout { side: Side, shift: i16, rev: u32 },     // where the sender has this peer
+    Here,                                             // the cursor is on the sender's screen
+    Join { seq: u32 },                                // control, and the cursor stays where it is
     Bye { reason: ByeReason },
 
     // ---- Datagram (QUIC unreliable datagram, order not required) ----
@@ -320,6 +322,13 @@ A computer with several displays counts as one block, and its edge is the outlin
 4. If a key or button is held at that moment (for example during a drag), there is no switch unless the user enables it in settings.
 5. On a switch the local side calls `set_grab(true)` and sends `Enter { x, y }` to the remote side. y is scaled proportionally, so the cursor lands in a natural place even when screen heights differ.
 6. In remote mode the router tracks a virtual cursor; when it crosses the opposite edge of the remote display, the router sends `Leave` and takes control back.
+
+**One cursor (as built)** Linked computers show one cursor, and every mouse, trackpad and keyboard works where it is. The computer without the cursor is in remote mode the whole time: its input is grabbed and its cursor hidden.
+
+- When the cursor comes home, that side sends `Here`; the other one grabs its input and answers with `Join`, which is an `Enter` that does not move the cursor.
+- When the mouse of the computer with the cursor pushes over the edge, it sends `Enter` at once; the other side sees that it is being controlled and ends its own grab.
+- When neither controls the other (just connected, after sleep), the first mouse that moves sends `Here`.
+- A return hotkey brings the cursor to the computer where it is pressed. A computer whose cursor is locked does not join.
 
 **Hotkeys (configurable)**
 
