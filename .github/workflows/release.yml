@@ -77,6 +77,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd files
+          # The artifacts keep the folders of the build. GitHub turns spaces in file names into
+          # dots, so do it here, or the names in SHA256SUMS.txt would not match.
+          mkdir release
+          find files -type f -print0 | while IFS= read -r -d "" file; do
+            name=$(basename "$file")
+            mv -n "$file" "release/${name// /.}"
+          done
+          cd release
+          test "$(ls | wc -l)" -eq 3 # Windows, and macOS for both processors.
           sha256sum * > SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --draft --generate-notes
