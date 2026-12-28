@@ -241,7 +241,6 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
                 // input of the whole system. Let go of everything and leave; the daemon
                 // notices the lost permission and waits for it.
                 tracing::warn!("the Accessibility permission is gone; the event tap is removed");
-                state.shared.set_grab(false);
                 let port = tap.mach_port().as_concrete_TypeRef();
                 // SAFETY: the port belongs to `tap`, which is still alive.
                 unsafe { CGEventTapEnable(port, false) };
@@ -250,6 +249,8 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
                 // SAFETY: as above; an invalid port only stops delivering, and `tap` is
                 // dropped right after.
                 unsafe { CFMachPortInvalidate(port) };
+                // Last: showing the cursor posts an event, which must not wait on the tap.
+                state.shared.set_grab(false);
                 return;
             }
         }
