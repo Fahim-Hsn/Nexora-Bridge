@@ -478,8 +478,9 @@ fn watch_power(link: Arc<Link>) -> Option<Box<dyn std::any::Any>> {
         .ok()
 }
 
-/// How often to ask macOS whether the Accessibility permission is still there.
-const PERMISSION_POLL: Duration = Duration::from_secs(1);
+/// How often to ask macOS whether the Accessibility permission is still there. Each time
+/// costs a child process, about 14 ms of CPU with macOS's part.
+const PERMISSION_POLL: Duration = Duration::from_secs(2);
 
 /// How long the daemon may take to stop after it has lost the permission.
 const PERMISSION_STOP: Duration = Duration::from_secs(2);
