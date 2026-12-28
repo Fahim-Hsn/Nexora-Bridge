@@ -177,6 +177,17 @@ impl InputInjector for NullInjector {
     }
 }
 
+/// On macOS the daemon asks whether it still has the Accessibility permission by starting
+/// itself as a child, which only answers and exits; this is that child's way out. Must be
+/// the first thing in `main`.
+#[cfg(target_os = "macos")]
+pub fn answer_if_asked() {
+    nb_platform_mac::answer_if_asked();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn answer_if_asked() {}
+
 /// Whether this process may still capture and inject. Only macOS can take that away
 /// while the daemon runs (Accessibility in System Settings).
 #[cfg(target_os = "macos")]

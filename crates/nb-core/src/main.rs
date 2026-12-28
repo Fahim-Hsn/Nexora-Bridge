@@ -30,6 +30,7 @@ use nb_platform::{InputInjector, PowerEvent, ScreenInfo};
 const STARTUP: Duration = Duration::from_secs(10);
 
 fn main() -> anyhow::Result<()> {
+    platform::answer_if_asked();
     let args = match args::parse(std::env::args().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -496,7 +497,8 @@ fn watch_permission(link: Arc<Link>) {
         return;
     }
     let watch = move || {
-        while platform::input_allowed() {
+        // Asked twice before stopping, so that one wrong answer costs no restart.
+        while platform::input_allowed() || platform::input_allowed() {
             std::thread::sleep(PERMISSION_POLL);
         }
         PERMISSION_LOST.store(true, Ordering::SeqCst);

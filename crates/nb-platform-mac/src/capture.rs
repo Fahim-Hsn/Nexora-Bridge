@@ -225,8 +225,8 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
         // SAFETY: the port belongs to `tap`, which lives until the end of this function.
         let off = !unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) };
         let tap_off = said_off || off;
-        // Asking takes about 10 ms (a request to macOS each time), too long for every turn
-        // of this thread, which all input waits for. A lost permission while the tap is on
+        // Asking takes a few milliseconds (a child process), too long for every turn of this
+        // thread, which all input waits for. A lost permission while the tap is on
         // is noticed by the daemon, which then ends; here it is asked before the tap is
         // switched on again, so a tap is never switched on without it.
         let trusted = !tap_off || crate::accessibility_granted();

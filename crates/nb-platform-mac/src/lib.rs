@@ -13,6 +13,7 @@ mod processes;
 mod screens;
 mod scroll;
 mod secrets;
+mod trust;
 
 pub use capture::MacCapture;
 pub use clipboard::MacClipboard;
@@ -21,6 +22,7 @@ pub use power::MacPowerWatch;
 pub use processes::process_names;
 pub use screens::MacScreens;
 pub use secrets::MacSecretStore;
+pub use trust::answer_if_asked;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -30,22 +32,10 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: core_foundation_sys::string::CFStringRef;
 }
 
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGPreflightPostEventAccess() -> bool;
-}
-
-/// Has the user allowed this process (or the terminal that runs it) to control the
-/// computer? Without it macOS silently ignores injected events.
-///
-/// Asks macOS every time. `AXIsProcessTrusted` asks only once per process and then keeps
-/// the answer until a distributed notification arrives, which macOS delivers only to the
-/// main thread's run loop; the daemon runs none, so it would never see a change (checked in
-/// the unified log: one TCC request for many calls). `CGPreflightPostEventAccess` sends
-/// its request on each call and is answered by the same Accessibility switch.
+/// Has the user allowed this program to control the computer? Without it macOS silently
+/// ignores injected events. Asked in a child process, see [`trust`]; a few milliseconds.
 pub fn accessibility_granted() -> bool {
-    // SAFETY: takes no arguments, has no preconditions and only asks macOS.
-    unsafe { CGPreflightPostEventAccess() }
+    trust::granted()
 }
 
 /// Like [`accessibility_granted`], but if it is not granted, macOS shows its own dialog that
