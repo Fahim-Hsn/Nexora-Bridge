@@ -43,7 +43,9 @@ fn main() -> anyhow::Result<()> {
     logs.dump_on_panic();
     let start = Instant::now();
     let result = run(args);
-    if PERMISSION_LOST.load(Ordering::SeqCst) {
+    // The capture may notice the loss first and end the daemon with an error of its own.
+    let lost = result.is_err() && !platform::input_allowed();
+    if lost || PERMISSION_LOST.load(Ordering::SeqCst) {
         tracing::warn!("stopped without the Accessibility permission; the next start waits for it");
         // Not a success, or launchd would not start the daemon again.
         anyhow::bail!("the Accessibility permission was taken away");
