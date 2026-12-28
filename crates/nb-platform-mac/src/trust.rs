@@ -1,11 +1,12 @@
 //! Whether macOS trusts the daemon with Accessibility, asked in a fresh child process.
 //!
 //! Inside a process macOS answers the question once and then keeps the answer:
-//! `AXIsProcessTrusted` reaches tccd only the first time (checked in the unified log). The cached answer is cleared by a notification that only a
-//! main-thread run loop receives, and the daemon's main thread runs none. So a daemon that
-//! waits would never see the switch go on, and one that runs would never see it go off. A
-//! child of the daemon has no cache, and macOS judges it by the same entry, because it
-//! inherits the daemon's responsible process.
+//! `AXIsProcessTrusted` reaches tccd only the first time (checked in the unified log). The
+//! cached answer is cleared by a notification that only a main-thread run loop receives,
+//! and the daemon's main thread runs none. So a daemon that waits would never see the
+//! switch go on, and one that runs would never see it go off. A child of the daemon has no
+//! cache, and macOS judges it by the same entry, because it inherits the daemon's
+//! responsible process.
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
