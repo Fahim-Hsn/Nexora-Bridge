@@ -27,7 +27,7 @@ Install it on both computers, in the same version. Both must be on the same netw
 2. The app is not signed yet, so macOS refuses it the first time: right-click it, choose **Open**, then **Open** again. On a recent macOS, go to **System Settings → Privacy & Security** and press **Open Anyway** instead.
 3. Open it. It starts the bridge and from then on starts it whenever you log in.
 4. macOS asks for **Accessibility** for `nexora-bridge-daemon`. Turn it on in **System Settings → Privacy & Security → Accessibility**; the window shows the steps and goes on by itself. After each update, remove the old entry and allow it again (this stops once the app is signed).
-5. macOS asks whether `nexora-bridge-daemon` may find devices on your local network: press **Allow**. Without it the computers do not find each other. If you missed the question, turn `nexora-bridge-daemon` on in **System Settings → Privacy & Security → Local Network**, then press **Restart** in the window.
+5. macOS asks whether **Nexora Bridge** may find devices on your local network: press **Allow**. Without it the computers do not find each other. If you missed the question, turn **Nexora Bridge** on in **System Settings → Privacy & Security → Local Network**, then press **Restart** in the window. Keep only one copy of the app.
 
 ## Use
 
@@ -44,7 +44,7 @@ The **Health** page checks the usual causes and can export a support bundle. It 
 
 | What you see | What to do |
 | --- | --- |
-| The computers do not find each other | Same network on both, no guest Wi-Fi, no VPN. On Windows set the network to Private. On the Mac turn on `nexora-bridge-daemon` under Privacy & Security → Local Network and press **Restart** |
+| The computers do not find each other | Same network on both, no guest Wi-Fi, no VPN. On Windows set the network to Private. On the Mac turn on **Nexora Bridge** under Privacy & Security → Local Network and press **Restart** |
 | It worked before an update | Update both computers; different versions may not connect |
 | The cursor does not cross | On the Layout page the two edges must touch where you cross |
 | The mouse jumps or gets stuck at the edge | Quit Barrier, Synergy, Input Leap or Deskflow |
