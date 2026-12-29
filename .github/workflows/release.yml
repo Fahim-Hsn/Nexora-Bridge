@@ -27,7 +27,14 @@ jobs:
       - name: Build the installer
         shell: bash
         run: |
-          cargo build --release --locked -p nb-core --target "$TARGET"
+          # Link the C runtime into the daemon: a PC without the Visual C++ Redistributable has no
+          # VCRUNTIME140.dll, and the daemon would not start there. Tauri does it for the window.
+          RUSTFLAGS="-C target-feature=+crt-static" \
+            cargo build --release --locked -p nb-core --target "$TARGET"
+          if grep -aqi "vcruntime140" "target/$TARGET/release/nexora-bridge-daemon.exe"; then
+            echo "the daemon still needs VCRUNTIME140.dll" >&2
+            exit 1
+          fi
           mkdir -p crates/nb-ui/src-tauri/binaries
           cp "target/$TARGET/release/nexora-bridge-daemon.exe" \
              "crates/nb-ui/src-tauri/binaries/nexora-bridge-daemon-$TARGET.exe"
