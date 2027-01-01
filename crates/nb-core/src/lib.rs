@@ -17,9 +17,10 @@ pub mod session;
 pub mod status;
 pub mod target;
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use nb_platform::PowerEvent;
@@ -33,6 +34,9 @@ use crate::reload::Mailbox;
 pub const HEARTBEAT: Duration = Duration::from_millis(500);
 /// Silence after which the other side counts as gone.
 pub const PEER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// An address the peer was seen at, and when.
+pub type PeerAt = Arc<Mutex<Option<(IpAddr, Instant)>>>;
 
 /// What the two halves of one daemon tell each other.
 #[derive(Debug, Default)]
@@ -50,6 +54,8 @@ pub struct Link {
     /// Counts how often the peer has connected to this machine. It is there then, so the other
     /// direction need not wait for its next attempt.
     pub peer_dialed: AtomicU32,
+    /// Where it connected from the last time, and when. Not touched on the input path.
+    pub peer_at: PeerAt,
     /// Count how often this computer went to sleep and woke up.
     pub suspends: AtomicU32,
     pub resumes: AtomicU32,

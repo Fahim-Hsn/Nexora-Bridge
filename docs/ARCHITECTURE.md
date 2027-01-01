@@ -263,7 +263,7 @@ All traffic goes over one QUIC connection (`quinn`, UDP port 47200), encrypted w
 
 - Each daemon announces the `_nexora-bridge._udp.local` service; the TXT record holds the device ID, name, OS and protocol version.
 - Paired peers are found by device ID, not by IP, so a new DHCP address is not a problem.
-- If the network blocks mDNS (some university and office Wi-Fi does), the fallback is an IP entered by hand in the config, plus an attempt at the last known IP.
+- If the network blocks mDNS (some university and office Wi-Fi does), the fallback is the address the peer last connected from, then an IP given with `--link`, then the last known IP.
 
 **Pairing flow**
 

@@ -583,7 +583,7 @@ fn control(
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
-    let resolve = target.resolver(discovery, config.port);
+    let resolve = target.resolver(discovery, link.peer_at.clone(), config.port);
     let mut net = QuicSender::connect_with(identity, target.trust.clone(), resolve)?;
     if target.peer.is_some() {
         sync_clipboard(&config, link, net.clipboard(), incoming);

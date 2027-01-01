@@ -186,6 +186,11 @@ fn both_machines_can_control_each_other() {
         });
         assert!(!pc.fake.is_grabbed());
         assert!(!pc.fake.has("abs 1 500"), "the cursor stays where it is");
+        // Each knows where the other one connected from, and can dial it there.
+        for link in [&pc.link, &mac.link] {
+            let at = *link.peer_at.lock().unwrap();
+            assert_eq!(at.map(|(ip, _)| ip), Some(addrs[0].ip()));
+        }
 
         wait_for("PC controls the Mac", || {
             pc.push(0, -1);

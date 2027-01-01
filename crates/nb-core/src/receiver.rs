@@ -3,7 +3,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use nb_net::{Incoming, QuicReceiver};
@@ -430,6 +430,11 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
                 new_session,
             }) => {
                 peer = Some(from);
+                if new_session {
+                    // Before `handle`, which makes the other direction dial.
+                    let mut at = link.peer_at.lock().unwrap_or_else(PoisonError::into_inner);
+                    *at = Some((from.ip(), Instant::now()));
+                }
                 if let Some(reply) = receiver.handle(&msg, new_session, Instant::now()) {
                     let _ = net.reply(from, &reply);
                 }
