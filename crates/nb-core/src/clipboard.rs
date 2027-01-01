@@ -103,7 +103,8 @@ pub enum Leaving {
 }
 
 /// Sync until the daemon ends. `outgoing` and `incoming` are the sessions this daemon has.
-/// Contents above `limit` bytes are not synced.
+/// Contents above `limit` bytes are not synced; 0 turns the sync off. `Link::clip_limit` changes
+/// the limit later.
 pub fn start(
     clipboard: Box<dyn Clipboard>,
     link: &Link,
@@ -112,6 +113,7 @@ pub fn start(
     limit: usize,
 ) -> io::Result<()> {
     let (tx, leaving) = bounded(QUEUE);
+    let (limit_tx, limits) = bounded(QUEUE);
     for net in outgoing.iter().chain(&incoming) {
         net.accept(limit);
     }
@@ -125,8 +127,9 @@ pub fn start(
     };
     std::thread::Builder::new()
         .name("clipboard".into())
-        .spawn(move || sync.run(&leaving, outgoing.as_ref(), incoming.as_ref()))?;
+        .spawn(move || sync.run(&leaving, &limits, outgoing.as_ref(), incoming.as_ref()))?;
     let _ = link.clipboard.set(tx);
+    let _ = link.clip_limit.set(limit_tx);
     Ok(())
 }
 
@@ -144,6 +147,7 @@ impl Sync {
     fn run(
         mut self,
         leaving: &Receiver<Leaving>,
+        limits: &Receiver<usize>,
         outgoing: Option<&ClipLink>,
         incoming: Option<&ClipLink>,
     ) {
@@ -160,6 +164,16 @@ impl Sync {
                             Leaving::BackToPeer => incoming,
                         };
                         self.send(|clip| net.is_some_and(|net| net.send(clip)))
+                    }
+                    Err(_) => return,
+                },
+                recv(limits) -> limit => match limit {
+                    Ok(limit) => {
+                        self.limit = limit;
+                        for net in outgoing.iter().chain(&incoming) {
+                            net.accept(limit);
+                        }
+                        Ok(())
                     }
                     Err(_) => return,
                 },
@@ -180,7 +194,7 @@ impl Sync {
 
     fn send(&mut self, send: impl FnOnce(Clip) -> bool) -> Result<()> {
         let count = self.clipboard.change_count();
-        if count == self.synced || self.activity.is_paused() {
+        if count == self.synced || self.limit == 0 || self.activity.is_paused() {
             return Ok(());
         }
         let clip = match self.clipboard.read_text()? {

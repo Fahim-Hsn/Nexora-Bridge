@@ -80,7 +80,7 @@ nexora-bridge/
 │   └── nb-ui/            # Tauri v2 app (Rust backend + small web frontend)
 ├── tools/
 │   ├── latency-bench/      # measures the round trip between two machines
-│   └── fake-peer/          # fake client for testing
+│   └── fake-sender/        # fake client for testing
 └── packaging/              # MSI/NSIS, .dmg, signing scripts
 ```
 
@@ -176,7 +176,7 @@ pub trait Permissions { fn check(&self) -> Vec<PermStatus>; fn open_settings(&se
 | Keyboard capture | `SetWindowsHookExW(WH_KEYBOARD_LL)` | `CGEventTapCreate` (keyDown, keyUp, flagsChanged) |
 | Mouse capture | `WH_MOUSE_LL` + Raw Input (`WM_INPUT`) for relative deltas | `CGEventTap`, `kCGMouseEventDeltaX/Y` fields |
 | Blocking local events (grab) | return `1` from the hook | return `NULL` from the tap callback |
-| Holding the cursor in remote mode | The hook swallows every movement; the cursor is never moved during a grab (DECISIONS 2026-12-26) | `CGAssociateMouseAndMouseCursorPosition(false)` + hide the cursor |
+| Holding the cursor in remote mode | The hook swallows every movement; the cursor is never moved during a grab (DECISIONS 2026-12-26); a tiny window under it hides it | `CGAssociateMouseAndMouseCursorPosition(false)` + hide the cursor |
 | Keyboard inject | `SendInput` + `KEYEVENTF_SCANCODE` | `CGEventCreateKeyboardEvent` + `CGEventPost(kCGHIDEventTap)` |
 | Mouse inject | `SendInput` (`MOUSEEVENTF_MOVE` / `ABSOLUTE`) | `CGEventCreateMouseEvent`, `CGWarpMouseCursorPosition` |
 | Scroll | `MOUSEEVENTF_WHEEL` / `HWHEEL` (120 = one notch) | `CGEventCreateScrollWheelEvent2` (pixel unit) |
@@ -213,6 +213,8 @@ pub enum Msg {
     ScreensChanged { displays: Vec<Display> },
     Ping { t: u64 }, Pong { t: u64 },
     Layout { side: Side, shift: i16, rev: u32 },     // where the sender has this peer
+    Here,                                             // the cursor is on the sender's screen
+    Join { seq: u32 },                                // control, and the cursor stays where it is
     Bye { reason: ByeReason },
 
     // ---- Datagram (QUIC unreliable datagram, order not required) ----
@@ -261,7 +263,7 @@ All traffic goes over one QUIC connection (`quinn`, UDP port 47200), encrypted w
 
 - Each daemon announces the `_nexora-bridge._udp.local` service; the TXT record holds the device ID, name, OS and protocol version.
 - Paired peers are found by device ID, not by IP, so a new DHCP address is not a problem.
-- If the network blocks mDNS (some university and office Wi-Fi does), the fallback is an IP entered by hand in the config, plus an attempt at the last known IP.
+- If the network blocks mDNS (some university and office Wi-Fi does), the fallback is the address the peer last connected from, then an IP given with `--link`, then the last known IP.
 
 **Pairing flow**
 
@@ -302,7 +304,7 @@ id = 1
 rect = { x = -1440, y = 90, w = 1440, h = 900 }   # logical points
 ```
 
-**Until multi-monitor layouts (v1.0)** `layout.toml` holds one place for the other computer:
+**As built** `layout.toml` holds one place for the other computer, not a rectangle per display:
 
 ```toml
 peer_side = "left"   # left, right, top or bottom
@@ -310,7 +312,7 @@ shift = 0            # along that edge, down or right, in thousandths of it (-90
 rev = 0              # goes up with every change by the user
 ```
 
-The outermost display on that side has the edge. Each computer has its own file; the daemons send each other their layout with every ping, and the one with the higher `rev` counts on both, mirrored.
+A computer with several displays counts as one block, and its edge is the outline of all displays on that side: at each position along the edge the outermost display there has it. The cursor never enters in a gap between displays. Displays plugged in, removed or rearranged count within a second, or when the cursor is back if it is on the other computer. Each computer has its own file; the daemons send each other their layout with every ping, and the one with the higher `rev` counts on both, mirrored.
 
 **Switching rules**
 
@@ -320,6 +322,14 @@ The outermost display on that side has the edge. Each computer has its own file;
 4. If a key or button is held at that moment (for example during a drag), there is no switch unless the user enables it in settings.
 5. On a switch the local side calls `set_grab(true)` and sends `Enter { x, y }` to the remote side. y is scaled proportionally, so the cursor lands in a natural place even when screen heights differ.
 6. In remote mode the router tracks a virtual cursor; when it crosses the opposite edge of the remote display, the router sends `Leave` and takes control back.
+
+**One cursor (as built)** Linked computers show one cursor, and every mouse, trackpad and keyboard works where it is. The computer without the cursor is in remote mode the whole time: its input is grabbed and its cursor hidden.
+
+- When the cursor comes home, that side sends `Here`; the other one grabs its input and answers with `Join`, which is an `Enter` that does not move the cursor.
+- When the mouse of the computer with the cursor pushes over the edge, it sends `Enter` at once; the other side sees that it is being controlled and ends its own grab.
+- When neither controls the other (just connected, after sleep), the first mouse that moves sends `Here`.
+- A return hotkey brings the cursor to the computer where it is pressed. A computer whose cursor is locked does not join.
+- While a computer shows its lock screen (`PowerEvent::ScreenLocked`, reported by macOS), it keeps its own input, so that the user can log in there. On Windows the lock screen has input of its own.
 
 **Hotkeys (configurable)**
 

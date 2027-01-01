@@ -2,8 +2,8 @@
   // This computer in the middle, the other one draggable all the way round it. It snaps to the
   // nearest place on an edge, and the part of the edge where the cursor crosses glows.
   import { live } from "../lib/state.svelte";
-  import { describe, type Layout, type Os, type Screen } from "../lib/ipc";
-  import { offset, snap, step, words, type Place } from "../lib/place";
+  import { describe, type Layout, type Screen } from "../lib/ipc";
+  import { crossing, inTile, offset, snap, step, words, type Place } from "../lib/place";
 
   let layout = $state<Layout | null>(null);
   let error = $state("");
@@ -36,11 +36,9 @@
   const AREA_H = 270;
   const GAP = 3;
 
-  // macOS reports displays in points; Windows, DPI aware, in pixels.
-  function bounds(screens: Screen[], os: Os | undefined) {
-    const d = (s: Screen) => (os === "windows" ? s.scale : 1);
-    const w = Math.max(...screens.map((s) => (s.x + s.w) / d(s))) - Math.min(...screens.map((s) => s.x / d(s)));
-    const h = Math.max(...screens.map((s) => (s.y + s.h) / d(s))) - Math.min(...screens.map((s) => s.y / d(s)));
+  function bounds(screens: Screen[]) {
+    const w = Math.max(...screens.map((s) => s.x + s.w)) - Math.min(...screens.map((s) => s.x));
+    const h = Math.max(...screens.map((s) => s.y + s.h)) - Math.min(...screens.map((s) => s.y));
     return { w, h };
   }
 
@@ -49,7 +47,7 @@
   const tile = $derived.by(() => {
     const l: Layout | null = layout;
     if (!l || l.local.length === 0) return null;
-    const { w, h } = bounds(l.local, live.status?.device.os);
+    const { w, h } = bounds(l.local);
     const k = Math.min((AREA_W - 20) / (3 * w), (AREA_H - 20) / (3 * h));
     return { w: w * k, h: h * k };
   });
@@ -79,16 +77,34 @@
   const target = $derived(drag && tile ? snap((at[0] - cx) / tile.w, (at[1] - cy) / tile.h) : place);
   const landing = $derived(center(target));
 
-  /** The part of this computer's edge that touches the other one. */
-  const edge = $derived.by(() => {
-    if (!tile) return null;
-    const [u, v] = offset(target);
-    if (target.side === "left" || target.side === "right") {
-      const x = cx + (u * tile.w) / 2;
-      return { x1: x, x2: x, y1: cy + (Math.max(0, v) - 0.5) * tile.h, y2: cy + (Math.min(0, v) + 0.5) * tile.h };
-    }
-    const y = cy + (v * tile.h) / 2;
-    return { y1: y, y2: y, x1: cx + (Math.max(0, u) - 0.5) * tile.w, x2: cx + (Math.min(0, u) + 0.5) * tile.w };
+  /** This computer's screens, inside its tile. */
+  const screens = $derived(inTile(layout?.local ?? []));
+
+  /** The same in the drawing. */
+  const drawn = $derived.by(() => {
+    if (!tile) return [];
+    const { w, h } = tile;
+    return screens.map((s) => ({ x: cx + (s.x - 0.5) * w, y: cy + (s.y - 0.5) * h, w: s.w * w, h: s.h * h }));
+  });
+  const rim = $derived(drawn.length > 1 ? 2.5 : 4);
+  /** The name stands on the largest screen. */
+  const label = $derived.by<[number, number]>(() => {
+    if (drawn.length === 0) return [cx, cy];
+    const s = drawn.reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a));
+    return [s.x + s.w / 2, s.y + s.h / 2];
+  });
+
+  /** The parts of this computer's edge that touch the other one, in the drawing. */
+  const edges = $derived.by(() => {
+    if (!tile) return [];
+    const { w, h } = tile;
+    const [x, y] = [cx - w / 2, cy - h / 2];
+    return crossing(screens, target).map((l) => ({
+      x1: x + l.x1 * w,
+      x2: x + l.x2 * w,
+      y1: y + l.y1 * h,
+      y2: y + l.y2 * h,
+    }));
   });
 
   function down(e: PointerEvent) {
@@ -147,14 +163,16 @@
 <section class="pad">
   <p class="muted">Drag {peerName} to where it stands on your desk: left, right, above, below, or partly along an edge. The cursor crosses where the edge glows.</p>
 
-  {#if tile && edge && layout}
+  {#if tile && layout}
     <svg bind:this={area} viewBox={`0 0 ${AREA_W} ${AREA_H}`} width="100%" class="area" role="group" aria-label="Screen layout">
       <!-- This computer. -->
       <g>
-        <rect x={cx - tile.w / 2} y={cy - tile.h / 2} width={tile.w} height={tile.h} rx="5" class="tile" />
-        <rect x={cx - tile.w / 2 + 4} y={cy - tile.h / 2 + 4} width={tile.w - 8} height={tile.h - 8} rx="2.5" class="glass" />
-        <text x={cx} y={cy - 2} class="t-name">This {live.status?.device.os === "windows" ? "PC" : "Mac"}</text>
-        <text x={cx} y={cy + 13} class="t-res">{res(layout.local[0])}</text>
+        {#each drawn as { x, y, w, h }}
+          <rect {x} {y} width={w} height={h} rx={drawn.length > 1 ? 3 : 5} class="tile" />
+          <rect x={x + rim} y={y + rim} width={Math.max(0, w - 2 * rim)} height={Math.max(0, h - 2 * rim)} rx="2.5" class="glass" />
+        {/each}
+        <text x={label[0]} y={label[1] - 2} class="t-name">This {live.status?.device.os === "windows" ? "PC" : "Mac"}</text>
+        <text x={label[0]} y={label[1] + 13} class="t-res">{layout.local.length > 1 ? `${layout.local.length} screens` : res(layout.local[0])}</text>
       </g>
 
       {#if drag}
@@ -162,8 +180,10 @@
       {/if}
 
       <!-- The part of the edge where the cursor crosses. -->
-      <line class={["edge-glow", { hover: drag }]} {...edge} />
-      <line {...edge} class="edge" />
+      {#each edges as edge}
+        <line class={["edge-glow", { hover: drag }]} {...edge} />
+        <line {...edge} class="edge" />
+      {/each}
 
       <!-- The other computer: draggable. -->
       <g class={["peer", { dragging: drag }]} style:transform={`translate(${at[0]}px, ${at[1]}px)`}

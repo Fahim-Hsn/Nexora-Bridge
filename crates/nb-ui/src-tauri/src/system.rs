@@ -18,6 +18,11 @@ pub fn run_fix(fix: &str) -> io::Result<()> {
             c.arg("firewall.cpl");
             c
         }
+        ("open_network_settings", "windows") => {
+            let mut c = Command::new("explorer.exe");
+            c.arg("ms-settings:network-status");
+            c
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

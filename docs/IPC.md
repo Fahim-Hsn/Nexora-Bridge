@@ -81,7 +81,7 @@ No params. Result:
 - `other_kvm`: other mouse and keyboard sharing programs running on this computer, such as `["Barrier"]`; empty when there is none or the computer cannot tell.
 - `since_ms`: time in the current state. `rtt_us`: last round trip, only where this side pings (`outgoing`), else `null`.
 - `controlled`: the other computer controls this one right now.
-- `input.permission`: `"granted"`, `"missing"` (macOS without Accessibility or Input Monitoring) or `"n/a"`.
+- `input.permission`: `"granted"`, `"missing"` (macOS without Accessibility or Input Monitoring) or `"n/a"`. On macOS a daemon started without Accessibility waits for it with the UI served (mode `link`, no sessions yet) and reports `"missing"` until it is granted, then starts by itself.
 
 ### status.subscribe
 
@@ -139,7 +139,7 @@ No params. Result:
 
 - `peer_side`: where the other computer is, seen from this one: `"left"`, `"right"`, `"top"` (above) or `"bottom"` (below).
 - `shift`: how far the other computer is shifted along that edge, down or to the right, in thousandths of the edge, from -900 to 900. The two edges count as equally long, so at 0 they line up whole and at 500 the lower (or right) half of this edge touches the first half of the other. The cursor crosses only where they touch.
-- `local`: this computer's displays in the OS's own units: points on macOS (`scale` 2.0 means two pixels per point), physical pixels on Windows (`scale` is the DPI setting, for information). `peer`: the other computer's, in its units. No message carries them yet, so it is `[]` in v0.6; they come with multi-monitor layouts in v1.0.
+- `local`: this computer's displays in the OS's own units: points on macOS (`scale` 2.0 means two pixels per point), physical pixels on Windows (`scale` is the DPI setting, for information). `peer`: the other computer's, in its units. Always `[]`: no message between the computers carries them, because positions along an edge are fractions of it and neither side needs the other's displays.
 
 ### layout.set
 
@@ -162,7 +162,7 @@ Names and rules as in CONFIG.md.
 
 ### config.set
 
-Params: the same object; fields that are left out keep their value. Checks everything first, then writes `config.toml`. Result: `{"ok": true, "restart_needed": ["port"]}`: the fields that only take effect after a restart (hot reload of the rest comes in v1.0; until then this lists every field that changed). Errors: `invalid_config`, `io`.
+Params: the same object; fields that are left out keep their value. Checks everything first, then writes `config.toml`. Result: `{"ok": true, "restart_needed": ["port"]}`: the fields that only take effect after a restart, which is only `port`. The rest counts at once, a new `remap` as soon as no key is held. Errors: `invalid_config`, `io`.
 
 ### diag.run
 
@@ -175,7 +175,7 @@ No params. Runs the health checks one after the other. Result at once: `{"starte
 {"method": "diag", "params": {"done": true}}
 ```
 
-Checks, in this order: `peer_found`, `connection` (collects round trips for 5 s; detail has p50/p95/p99, `warn` above 10 ms), `packet_loss` (`skipped` in v0.6: not measured yet), `input_capture` (time since the last event; `warn` after 60 s quiet), `other_kvm` (`warn` while Barrier, Synergy, Input Leap or Deskflow shares the mouse on this computer), `permissions` (macOS), `firewall` (Windows: `fail` when this computer reaches the other but not the other way round). A run takes about 6 s. `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `restart_daemon`. Errors: `busy`.
+Checks, in this order: `peer_found`, `connection` (collects round trips for 5 s; detail has p50/p95/p99, `warn` above 10 ms), `packet_loss` (`skipped` in v0.6: not measured yet), `input_capture` (time since the last event; `warn` after 60 s quiet), `other_kvm` (`warn` while Barrier, Synergy, Input Leap or Deskflow shares the mouse on this computer), `permissions` (macOS), `firewall` (Windows: `fail` when this computer reaches the other but not the other way round; names a network that Windows calls public as the cause). A run takes about 6 s. `status` is `running`, `ok`, `warn`, `fail` or `skipped`. `fix`, when present, names an action the UI offers as one click: `open_accessibility_settings`, `open_input_monitoring_settings`, `open_firewall_settings`, `open_network_settings`, `restart_daemon`. Errors: `busy`.
 
 ### diag.export
 
@@ -183,7 +183,7 @@ Params: `{"path": "<folder>"}`. Writes `nexora-bridge-diag-<date>-<time>.zip` (U
 
 ### control.switch
 
-Params: `{"to": "peer"}` or `{"to": "local"}`. Moves control as if the cursor had crossed the edge, or as a return hotkey does. To the peer it does nothing while a button is held. Result: `{"ok": true}`. Errors: `invalid_params`, `not_paired` (this daemon does not control another computer), `peer_unreachable` (the session is not connected).
+Params: `{"to": "peer"}` or `{"to": "local"}`. Moves the cursor as if it had crossed the edge, or as a return hotkey does; nothing happens if it is there already. To the peer it does nothing while a button is held. Result: `{"ok": true}`. Errors: `invalid_params`, `not_paired` (this daemon does not control another computer), `peer_unreachable` (the session is not connected).
 
 ### control.lock
 

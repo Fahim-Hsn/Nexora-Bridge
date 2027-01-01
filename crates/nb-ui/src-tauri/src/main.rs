@@ -7,6 +7,8 @@
 
 mod daemon;
 mod ipc;
+#[cfg(target_os = "macos")]
+mod launchd;
 mod system;
 
 use std::sync::Arc;
@@ -148,8 +150,17 @@ fn show(app: &AppHandle) {
 }
 
 fn main() {
+    // Without a window, for the logon task and the installer.
+    #[cfg(windows)]
+    match std::env::args().nth(1).as_deref() {
+        Some("--daemon") => std::process::exit(daemon::run()),
+        Some("--stop-daemon") => std::process::exit(daemon::stop_running()),
+        _ => {}
+    }
     let ipc = Ipc::new();
     tauri::Builder::default()
+        // Has to be the first plugin. The second one ends at once.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .manage(ipc.clone())
         .invoke_handler(tauri::generate_handler![
             ipc_call,
@@ -195,6 +206,26 @@ fn main() {
             let handle = app.handle().clone();
             let notify = handle.clone();
             let starter = ipc.clone();
+            // The daemon names this app as its responsible code (see `launchd::plist`), so
+            // macOS asks the app for the Local Network permission. An agent cannot show that
+            // question; the window can. Connecting a UDP socket to a local address brings it
+            // up without sending anything (Apple TN3179, "Trigger the local network alert").
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(|| {
+                let _ = std::net::UdpSocket::bind("0.0.0.0:0")
+                    .and_then(|socket| socket.connect("224.0.0.251:5353"));
+            });
+            // After the app was moved or updated, the daemon that runs may be another
+            // bundle's: start this one's instead.
+            #[cfg(target_os = "macos")]
+            if launchd::outdated() {
+                let ipc = ipc.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = daemon::restart(&ipc) {
+                        eprintln!("could not move the daemon to this app: {e}");
+                    }
+                });
+            }
             ipc.run(
                 move |method, params| {
                     let _ =

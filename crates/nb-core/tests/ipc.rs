@@ -109,7 +109,7 @@ fn context(
             os: "windows".into(),
         },
         mode,
-        config: Mutex::new(Config::default()),
+        config: Arc::new(Mutex::new(Config::default())),
         dir: Some(dir.to_path_buf()),
         peers: Box::new(|| {
             vec![PeerView {
@@ -148,6 +148,7 @@ fn context(
         }),
         pairing,
         other_kvm: Box::new(|| Some(vec!["Barrier"])),
+        public_network: Box::new(|| false),
         diag: Default::default(),
         stop: Arc::default(),
     }
@@ -366,10 +367,7 @@ fn config_set_checks_everything_then_writes() {
         ui.call("config.set", json!({"clipboard_mb": 10, "port": 47200}))
             .unwrap(),
     );
-    assert_eq!(
-        answer,
-        json!({"ok": true, "restart_needed": ["clipboard_mb"]})
-    );
+    assert_eq!(answer, json!({"ok": true, "restart_needed": []}));
     let written = Config::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(written.settings().clipboard_mb, 10);
     assert_eq!(written.settings().port, 47200);
@@ -378,6 +376,14 @@ fn config_set_checks_everything_then_writes() {
     let config = result(ui.call("config.get", Value::Null).unwrap());
     assert_eq!(config["clipboard_mb"], 10);
     assert_eq!(config["remap"].as_object().unwrap().len(), 4);
+
+    // Only the port waits for a restart; the rest goes to the running parts.
+    let answer = result(
+        ui.call("config.set", json!({"port": 5000, "remap": {}}))
+            .unwrap(),
+    );
+    assert_eq!(answer, json!({"ok": true, "restart_needed": ["port"]}));
+    assert!(d.link.remap.is_full() && !d.link.hotkeys.is_full());
 }
 
 #[test]

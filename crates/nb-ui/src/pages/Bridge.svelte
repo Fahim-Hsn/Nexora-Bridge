@@ -31,7 +31,7 @@
   const headline = $derived.by(() => {
     switch (live.link) {
       case "active":
-        return live.flow === "out" ? `Controlling ${s?.peer?.name}` : `${s?.peer?.name} is in control`;
+        return live.flow === "out" ? `Cursor on ${s?.peer?.name}` : `Cursor on this ${s?.device.os === "macos" ? "Mac" : "PC"}`;
       case "connected":
         return `Linked with ${s?.peer?.name}`;
       case "reconnecting":
@@ -133,7 +133,7 @@
     <div class="actions">
       <button class="btn" disabled={live.link !== "connected" && live.link !== "active"}
         onclick={() => act(() => live.daemon!.call("control.switch", { to: live.flow === "out" ? "local" : "peer" }))}>
-        {live.flow === "out" ? "Take control back" : `Switch to ${s.peer?.name}`}
+        {live.flow === "out" ? "Bring the cursor here" : `Move the cursor to ${s.peer?.name}`}
       </button>
       <label class="lock">
         <input type="checkbox" bind:checked={locked}

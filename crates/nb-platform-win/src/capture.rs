@@ -39,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     XBUTTON1,
 };
 
+use crate::blank::Blank;
 use crate::screens::{use_physical_pixels, WinScreens};
 
 const RETRY_MS: u32 = 10;
@@ -132,6 +133,8 @@ fn report_motion() {
 #[derive(Default)]
 pub struct WinCapture {
     thread: Option<(u32, JoinHandle<()>)>,
+    /// Hides the cursor during a grab. Without it the cursor only stays visible.
+    blank: Option<Blank>,
 }
 
 impl WinCapture {
@@ -162,6 +165,9 @@ impl InputCapture for WinCapture {
             .recv()
             .map_err(|_| PlatformError::Os("capture thread stopped".into()))??;
         self.thread = Some((id, thread));
+        self.blank = Blank::start(&GRAB)
+            .inspect_err(|error| tracing::warn!(%error, "the cursor cannot be hidden"))
+            .ok();
         Ok(())
     }
 
@@ -172,15 +178,21 @@ impl InputCapture for WinCapture {
             leave_the_edge();
         }
         GRAB.store(grab, Ordering::SeqCst);
+        if let Some(blank) = &self.blank {
+            blank.look();
+        }
     }
 
     fn move_cursor(&self, x: i32, y: i32) {
+        // This is where it has to be when the grab ends, even if it already stands there.
+        GRABBED_AT.store(NOWHERE, Ordering::SeqCst);
         // SAFETY: no preconditions.
         unsafe { SetCursorPos(x, y) };
     }
 
     fn stop(&mut self) {
         GRAB.store(false, Ordering::SeqCst);
+        self.blank = None;
         if let Some((id, thread)) = self.thread.take() {
             // SAFETY: as in `set_grab`.
             unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
@@ -876,6 +888,46 @@ mod tests {
         capture.stop();
         put(before);
         assert_eq!((during, after, chosen), ((0, 300), center, (10, 200)));
+    }
+
+    #[test]
+    #[ignore = "hides the real cursor for a moment; run by hand"]
+    fn the_cursor_is_hidden_during_a_grab() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetCursorInfo, CURSORINFO, CURSOR_SHOWING,
+        };
+        let visible = || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let mut info = CURSORINFO {
+                cbSize: size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info` is valid to write to and has its size set.
+            assert_ne!(unsafe { GetCursorInfo(&mut info) }, 0);
+            info.flags & CURSOR_SHOWING != 0 && !info.hCursor.is_null()
+        };
+        let (tx, _rx) = bounded(1024);
+        let mut capture = WinCapture::new();
+        capture.start(tx).unwrap();
+        // Programs hide the cursor themselves while the user types; a movement ends that.
+        let home = WinScreens.cursor_pos();
+        capture.move_cursor(home.0 / 2 + 50, home.1 / 2 + 50);
+        let before = visible();
+        capture.set_grab(true);
+        let during = visible();
+        capture.set_grab(false);
+        let after = visible();
+        // Also when the capture just ends.
+        capture.set_grab(true);
+        let again = visible();
+        capture.stop();
+        let stopped = visible();
+        // SAFETY: no preconditions.
+        unsafe { SetCursorPos(home.0, home.1) };
+        assert_eq!(
+            (before, during, after, again, stopped),
+            (true, false, true, false, true)
+        );
     }
 
     #[test]

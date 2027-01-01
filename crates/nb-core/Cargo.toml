@@ -31,3 +31,6 @@ widestring = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nb-platform-mac = { path = "../nb-platform-mac" }
+
+[dev-dependencies]
+proptest.workspace = true

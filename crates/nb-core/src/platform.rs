@@ -99,6 +99,16 @@ pub fn other_kvm() -> Option<Vec<&'static str>> {
     running_programs().ok().map(nb_platform::other_kvm)
 }
 
+/// Whether the firewall treats a connected network as public. Only Windows tells networks apart.
+pub fn public_network() -> bool {
+    #[cfg(windows)]
+    return nb_platform_win::on_public_network()
+        .inspect_err(|e| tracing::warn!("the kind of network is not known: {e}"))
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(windows)]
 fn running_programs() -> Result<Vec<String>> {
     nb_platform_win::running_programs()
@@ -167,6 +177,17 @@ impl InputInjector for NullInjector {
     }
 }
 
+/// On macOS the daemon asks whether it still has the Accessibility permission by starting
+/// itself as a child, which only answers and exits; this is that child's way out. Must be
+/// the first thing in `main`.
+#[cfg(target_os = "macos")]
+pub fn answer_if_asked() {
+    nb_platform_mac::answer_if_asked();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn answer_if_asked() {}
+
 /// Whether this process may still capture and inject. Only macOS can take that away
 /// while the daemon runs (Accessibility in System Settings).
 #[cfg(target_os = "macos")]
@@ -176,5 +197,17 @@ pub fn input_allowed() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn input_allowed() -> bool {
+    true
+}
+
+/// Like [`input_allowed`], but on macOS a missing permission also brings up macOS's own
+/// dialog (once per program) and puts this program into the Accessibility list.
+#[cfg(target_os = "macos")]
+pub fn request_input() -> bool {
+    nb_platform_mac::request_accessibility()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_input() -> bool {
     true
 }

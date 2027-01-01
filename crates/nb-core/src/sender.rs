@@ -5,20 +5,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{select, Receiver};
 use nb_net::{QuicSender, Replies};
 use nb_platform::{InputCapture, RawEvent, ScreenInfo};
 use nb_protocol::Msg;
 
 use crate::clipboard::Leaving;
 use crate::layout::{Edge, NORM_MAX};
-use crate::router::{Action, ReturnReason, Router};
+use crate::router::{Action, Out, ReturnReason, Router};
 use crate::session::Session;
 use crate::status::Direction;
-use crate::{Link, Seen, Switch, HEARTBEAT, PEER_TIMEOUT};
+use crate::{Link, Seen, Switch, Waker, HEARTBEAT, PEER_TIMEOUT};
 
 /// Time between pings until the peer answers.
 const FIRST_PING: Duration = Duration::from_millis(100);
+/// How often to look whether the displays have changed, while the cursor is on this computer.
+const SCREEN_CHECK: Duration = Duration::from_secs(1);
 /// Size of the capture → router channel.
 pub const CHANNEL_CAPACITY: usize = 1024;
 
@@ -38,6 +40,7 @@ pub fn run(
         net.replies(Duration::from_millis(250))?,
         start,
         link.outgoing.clone(),
+        link.waker.clone(),
     );
     let mut next_ping = start;
     let mut was_alive = false;
@@ -48,6 +51,7 @@ pub fn run(
     let mut permission_lost = Seen::new(&link.permission_lost);
     let mut layout = link.layout.get();
     router.set_edge(Edge::of(&screens.displays(), layout));
+    let mut next_screens = start + SCREEN_CHECK;
 
     let result = loop {
         let now = Instant::now();
@@ -56,11 +60,17 @@ pub fn run(
         }
         // The pings wake this loop soon enough for this too.
         let current = link.layout.get();
-        if current != layout {
+        let rearranged = current != layout;
+        if rearranged {
             layout = current;
-            router.set_edge(Edge::of(&screens.displays(), layout));
             // Tell the peer now.
             next_ping = now;
+        }
+        // A display may have been added, removed or moved. Listing them allocates and can take
+        // half a millisecond, so not while input goes to the peer.
+        if rearranged || (now >= next_screens && !router.is_remote()) {
+            router.set_edge(Edge::of(&screens.displays(), layout));
+            next_screens = now + SCREEN_CHECK;
         }
         if now >= next_ping {
             let t = now.duration_since(start).as_micros() as u64;
@@ -80,15 +90,16 @@ pub fn run(
         }
         // The pings wake this loop at least every 500 ms, soon enough for both.
         if suspends.changed(&link.suspends) {
-            router.return_home(ReturnReason::Suspend, &mut |a| {
-                perform(a, net, capture, link)
-            });
+            router.return_home(ReturnReason::Suspend, &mut |a| perform(a, net, capture));
         }
         if permission_lost.changed(&link.permission_lost) {
             router.return_home(ReturnReason::PermissionLost, &mut |a| {
-                perform(a, net, capture, link)
+                perform(a, net, capture)
             });
         }
+        router.set_screen_locked(link.screen_locked.load(Ordering::SeqCst), &mut |a| {
+            perform(a, net, capture)
+        });
         if resumes.changed(&link.resumes) {
             tracing::info!("this computer woke up; connecting again");
             // The old connection may look alive, because some clocks stop during sleep.
@@ -109,53 +120,65 @@ pub fn run(
                     format_args!("no answer for {ms} ms, last rtt {rtt} us"),
                 );
             }
-            router.set_peer_alive(alive, &mut |a| perform(a, net, capture, link));
+            router.set_peer_alive(alive, &mut |a| perform(a, net, capture));
         }
         session.tick(now);
 
         if let Some((at, seq)) = heartbeat.take_peer_edge() {
-            router.peer_edge(at, seq, &mut |a| perform(a, net, capture, link));
+            router.peer_edge(at, seq, &mut |a| perform(a, net, capture));
         }
 
         if heartbeat.take_peer_restarted() {
-            router.peer_refused(now, &mut |a| perform(a, net, capture, link));
+            router.peer_refused(now, &mut |a| perform(a, net, capture));
         }
-        router.set_controlled(link.controlled.load(Ordering::SeqCst), &mut |a| {
-            perform(a, net, capture, link);
-        });
+        look_at_visit(router, link, &mut |a| perform(a, net, capture));
+        if let Some(hotkeys) = link.hotkeys.take() {
+            router.set_hotkeys(hotkeys);
+        }
         router.set_locked(link.locked.load(Ordering::Relaxed));
         match link.take_switch() {
-            Switch::ToPeer => router.switch_to_peer(&mut |a| perform(a, net, capture, link)),
-            Switch::ToLocal => router.return_home(ReturnReason::Requested, &mut |a| {
-                perform(a, net, capture, link)
-            }),
+            Switch::ToPeer => router.switch_to_peer(&mut |a| perform(a, net, capture)),
+            Switch::ToLocal => {
+                router.return_home(ReturnReason::Requested, &mut |a| perform(a, net, capture))
+            }
             Switch::None => {}
         }
+        if link.peer_has_cursor.swap(false, Ordering::SeqCst) {
+            router.peer_has_cursor();
+        }
+        router.try_join(&mut |a| perform(a, net, capture));
 
         follow(&mut session, router, link, now);
         let wake = router.flush_at().map_or(next_ping, |at| at.min(next_ping));
-        match events.recv_deadline(wake) {
-            Ok(event) => {
-                link.input_seen();
-                let out = &mut |a| perform(a, net, capture, link);
-                // May have changed during the wait.
-                router.set_controlled(link.controlled.load(Ordering::SeqCst), out);
-                router.event(event, Instant::now(), out);
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                router.tick(Instant::now(), &mut |a| perform(a, net, capture, link));
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                break Err(io::Error::other("input capture stopped"));
+        select! {
+            recv(events) -> event => match event {
+                Ok(event) => {
+                    link.input_seen();
+                    let out = &mut |a| perform(a, net, capture);
+                    // May have changed during the wait.
+                    look_at_visit(router, link, out);
+                    router.event(event, Instant::now(), out);
+                }
+                Err(_) => break Err(io::Error::other("input capture stopped")),
+            },
+            // The other threads have news; the next round looks at them.
+            recv(link.waker.rx) -> _ => {}
+            default(wake.saturating_duration_since(Instant::now())) => {
+                router.tick(Instant::now(), &mut |a| perform(a, net, capture));
             }
         }
         follow(&mut session, router, link, Instant::now());
     };
-    router.return_home(ReturnReason::Shutdown, &mut |a| {
-        perform(a, net, capture, link)
-    });
+    router.return_home(ReturnReason::Shutdown, &mut |a| perform(a, net, capture));
     follow(&mut session, router, link, Instant::now());
     result
+}
+
+/// Tell the router whether the peer controls this machine.
+fn look_at_visit(router: &mut Router, link: &Link, out: Out) {
+    let visit = link.visit();
+    let entry = visit.and_then(|_| link.entry.take());
+    router.set_controlled(visit, entry, out);
 }
 
 /// Bring the session in line with what the router decided.
@@ -164,21 +187,25 @@ fn follow(session: &mut Session, router: &Router, link: &Link, now: Instant) {
         return;
     }
     if router.is_remote() {
-        // By the edge or by control.switch from the UI.
-        session.activate(now, "control went to the peer");
-        link.leaving(Leaving::ToPeer);
+        if router.is_joined() {
+            // The clipboard crossed when the cursor did.
+            session.activate(now, "this computer's input follows the cursor to the peer");
+        } else {
+            // By the edge or by control.switch from the UI.
+            session.activate(now, "control went to the peer");
+            link.leaving(Leaving::ToPeer);
+        }
     } else if let Some(reason) = router.last_return() {
         session.deactivate(now, format_args!("{reason:?}"));
     }
 }
 
-fn perform(action: Action, net: &mut QuicSender, capture: &dyn InputCapture, link: &Link) {
+fn perform(action: Action, net: &mut QuicSender, capture: &dyn InputCapture) {
     match action {
         // Errors are left to the heartbeat, which returns control if the peer is gone.
         Action::Send(msg) => drop(net.send(&msg)),
         Action::Grab(grab) => capture.set_grab(grab),
         Action::MoveCursor(x, y) => capture.move_cursor(x, y),
-        Action::HandBack => link.hand_back.store(true, Ordering::SeqCst),
     }
 }
 
@@ -194,8 +221,7 @@ struct Shared {
     last_pong: AtomicU64,
     rtt: AtomicU64,
     /// The last `Enter` from the peer: `seq` in the upper half, `x` and `y` with 16 bits each in
-    /// the lower. 0 = none, because `seq` starts at 1. The main loop picks it up at the next mouse movement; the
-    /// user is moving the mouse when this happens.
+    /// the lower. 0 = none, because `seq` starts at 1.
     peer_edge: AtomicU64,
     /// The peer does not know that it is controlled.
     peer_restarted: AtomicBool,
@@ -204,7 +230,7 @@ struct Shared {
 
 impl Heartbeat {
     /// Round trips also go to `shown`, for the UI.
-    fn spawn(replies: Replies, start: Instant, shown: Arc<Direction>) -> Self {
+    fn spawn(replies: Replies, start: Instant, shown: Arc<Direction>, waker: Waker) -> Self {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         std::thread::spawn(move || {
@@ -222,8 +248,12 @@ impl Heartbeat {
                         let bits = |v: i32| v.clamp(0, NORM_MAX) as u64;
                         let value = u64::from(seq) << 32 | bits(x) << 16 | bits(y);
                         s.peer_edge.store(value, Ordering::Relaxed);
+                        waker.wake();
                     }
-                    Some(Msg::Leave { seq: 0 }) => s.peer_restarted.store(true, Ordering::Relaxed),
+                    Some(Msg::Leave { seq: 0 }) => {
+                        s.peer_restarted.store(true, Ordering::Relaxed);
+                        waker.wake();
+                    }
                     // "Port unreachable" returns at once; do not spin on it.
                     None if asked.elapsed() < Duration::from_millis(1) => {
                         std::thread::sleep(Duration::from_millis(10));

@@ -6,6 +6,7 @@
   import Keys from "./pages/Keys.svelte";
   import Diagnostics from "./pages/Diagnostics.svelte";
   import About from "./pages/About.svelte";
+  import Permission from "./pages/Permission.svelte";
   import { live } from "./lib/state.svelte";
   import { trayState } from "./lib/system";
 
@@ -27,6 +28,9 @@
   // Windows has its own title bar with the app's name, and scrollbars that take up space.
   const windows = navigator.userAgent.includes("Windows");
 
+  // The daemon waits for Accessibility before it does anything else (macOS only).
+  const waiting = $derived(live.status?.device.os === "macos" && live.status.input.permission === "missing");
+
   live.start();
   $effect(() => {
     trayState(live.link);
@@ -44,7 +48,7 @@
 
 <div class="shell">
   <header class={[{ mac: mac }]} data-tauri-drag-region>
-    <h1 data-tauri-drag-region>{titles[page]}</h1>
+    <h1 data-tauri-drag-region>{waiting ? "Nexora Bridge" : titles[page]}</h1>
     <button class={["icon", { on: page === "about" }]} onclick={() => (page = page === "about" ? "bridge" : "about")}
       aria-label="About">
       <Glyph name="info" size={18} />
@@ -52,7 +56,9 @@
   </header>
 
   <main class={{ windows }}>
-    {#if page === "bridge"}
+    {#if waiting}
+      <Permission />
+    {:else if page === "bridge"}
       <Bridge go={(p: Page) => (page = p)} />
     {:else if page === "devices"}
       <Devices />
@@ -67,7 +73,7 @@
     {/if}
   </main>
 
-  <nav>
+  <nav class={{ hidden: waiting }}>
     {#each pages as p}
       <button class={[{ current: page === p.id }]} onclick={() => (page = p.id)} aria-current={page === p.id ? "page" : undefined}>
         <Glyph name={p.glyph} />
@@ -146,6 +152,10 @@
     border-top: 1px solid var(--c-hairline);
     background: var(--c-bg);
     padding: var(--sp-1) var(--sp-2) var(--sp-2);
+  }
+
+  nav.hidden {
+    visibility: hidden;
   }
 
   nav button {

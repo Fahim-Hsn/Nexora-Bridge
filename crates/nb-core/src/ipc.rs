@@ -99,8 +99,9 @@ pub struct Context {
     pub device: Device,
     /// `link`, `peer`, `listen` or `idle`.
     pub mode: &'static str,
-    /// As the daemon runs; `config.set` changes the file and this, not the running daemon.
-    pub config: Mutex<Config>,
+    /// `config.set` and an edited config.toml change this and, except for the port, the running
+    /// daemon (see `reload`).
+    pub config: Arc<Mutex<Config>>,
     /// Where config.toml and layout.toml are written. `None`: nowhere, they cannot be set.
     pub dir: Option<PathBuf>,
     pub peers: Box<dyn Fn() -> Vec<PeerView> + Send + Sync>,
@@ -111,6 +112,8 @@ pub struct Context {
     pub pairing: Option<Arc<Pairing>>,
     /// Other mouse and keyboard sharing programs that run now. `None`: it cannot tell.
     pub other_kvm: Box<dyn Fn() -> Option<Vec<&'static str>> + Send + Sync>,
+    /// This computer is on a network that Windows calls public.
+    pub public_network: Box<dyn Fn() -> bool + Send + Sync>,
     pub diag: crate::diag::Diag,
     /// Set by `daemon.stop`; the daemon then ends as after Ctrl+C.
     pub stop: Arc<AtomicBool>,
@@ -158,7 +161,7 @@ pub fn connect(endpoint: &str) -> io::Result<Stream> {
 }
 
 /// Listen at `endpoint`. Only the user running the daemon may connect: on Windows the pipe
-/// gets a security descriptor for its owner; on macOS the socket lives in a folder of the user
+/// gets a security descriptor for that user; on macOS the socket lives in a folder of the user
 /// (`~/Library/Application Support`), which others cannot enter.
 pub fn bind(endpoint: &str) -> io::Result<Listener> {
     if !cfg!(windows) {
@@ -193,9 +196,12 @@ fn options(endpoint: &str) -> io::Result<ListenerOptions<'_>> {
 fn owner_only(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
     use interprocess::os::windows::local_socket::ListenerOptionsExt;
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-    // Full access for the pipe's owner (the user who started the daemon) and for SYSTEM; the
-    // default would let every user open it for reading.
-    let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)")
+    // Full access for the user who runs the daemon and for SYSTEM; the default would let every
+    // user open it for reading. The user is named by SID, not as the owner: a daemon with
+    // administrator rights creates things owned by the Administrators group, and the window,
+    // which has no such rights, could not connect.
+    let user = nb_platform_win::user_sid()?;
+    let sddl = widestring::U16CString::from_str(format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)"))
         .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
     Ok(options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?))
 }
@@ -399,7 +405,7 @@ fn call(
             if enabled && context.config().clipboard_limit == 0 {
                 return Err((
                     code::INVALID_CONFIG,
-                    "clipboard_mb: 0 turns the sync off; set it with config.set and restart".into(),
+                    "clipboard_mb: 0 turns the sync off; set it with config.set".into(),
                 ));
             }
             context.link.clip.set_paused(!enabled);
@@ -574,22 +580,15 @@ fn set_config(params: &Value, context: &Context) -> Answer {
     };
     crate::config::write_file(&dir.join(crate::config::FILE), &text)
         .map_err(|e| (code::IO, format!("{e:#}")))?;
-    let after = config.settings();
-    *context.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
-    // Until hot reload (v1.0) every change waits for a restart.
-    let changed: Vec<&str> = [
-        ("port", before.port != after.port),
-        (
-            "return_hotkeys",
-            before.return_hotkeys != after.return_hotkeys,
-        ),
-        ("clipboard_mb", before.clipboard_mb != after.clipboard_mb),
-        ("remap", before.remap != after.remap),
-    ]
-    .into_iter()
-    .filter_map(|(name, changed)| changed.then_some(name))
-    .collect();
-    Ok(json!({"ok": true, "restart_needed": changed}))
+    let restart: &[&str] = if config.port == before.port {
+        &[]
+    } else {
+        &["port"]
+    };
+    let mut current = context.config.lock().unwrap_or_else(|e| e.into_inner());
+    crate::reload::apply(&context.link, &current, &config);
+    *current = config;
+    Ok(json!({"ok": true, "restart_needed": restart}))
 }
 
 fn invalid_config(field: &str, message: String) -> (i64, String) {

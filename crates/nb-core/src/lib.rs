@@ -10,45 +10,66 @@ pub mod logs;
 pub mod pairing;
 pub mod peers;
 pub mod receiver;
+pub mod reload;
 pub mod router;
 pub mod sender;
 pub mod session;
 pub mod status;
 pub mod target;
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{bounded, Receiver, Sender};
 use nb_platform::PowerEvent;
 
 use crate::clipboard::Leaving;
+use crate::config::{Hotkey, Remap};
 use crate::layout::{Layout, SharedLayout};
+use crate::reload::Mailbox;
 
 /// How often the sending side pings.
 pub const HEARTBEAT: Duration = Duration::from_millis(500);
 /// Silence after which the other side counts as gone.
 pub const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// An address the peer was seen at, and when.
+pub type PeerAt = Arc<Mutex<Option<(IpAddr, Instant)>>>;
+
 /// What the two halves of one daemon tell each other.
 #[derive(Debug, Default)]
 pub struct Link {
     /// Set by the receiver while the peer controls this machine.
     pub controlled: AtomicBool,
-    /// Set by the router when the user wants to end that with this machine's own mouse or
-    /// keyboard. Cleared by the receiver.
-    pub hand_back: AtomicBool,
+    /// Counts the times the peer has taken control.
+    pub visits: AtomicU32,
+    /// Where the cursor came in with the current visit.
+    pub entry: Mailbox<(i32, i32)>,
+    /// Set by the receiver when the peer says that the cursor is on its screen.
+    pub peer_has_cursor: AtomicBool,
+    /// Wakes the router's loop, which otherwise sleeps until the next input or ping.
+    pub waker: Waker,
     /// Counts how often the peer has connected to this machine. It is there then, so the other
     /// direction need not wait for its next attempt.
     pub peer_dialed: AtomicU32,
+    /// Where it connected from the last time, and when. Not touched on the input path.
+    pub peer_at: PeerAt,
     /// Count how often this computer went to sleep and woke up.
     pub suspends: AtomicU32,
     pub resumes: AtomicU32,
+    /// This computer shows its lock screen.
+    pub screen_locked: AtomicBool,
     /// Counts how often the OS took away the permission to capture and inject.
     pub permission_lost: AtomicU32,
     /// Set when the clipboard is synced.
     pub clipboard: OnceLock<Sender<Leaving>>,
+    /// The same for a new size limit, in bytes.
+    pub clip_limit: OnceLock<Sender<usize>>,
+    /// Changed settings: new return hotkeys for the router, a new remap for the receiver.
+    pub hotkeys: Mailbox<Vec<Hotkey>>,
+    pub remap: Mailbox<Remap>,
     /// Where the peer is. The UI and the peer change it, the router and the receiver follow.
     pub layout: SharedLayout,
     /// What the UI sees of each direction.
@@ -91,6 +112,12 @@ impl Link {
         }
     }
 
+    /// The visit of the peer that is going on.
+    pub fn visit(&self) -> Option<u32> {
+        let controlled = self.controlled.load(Ordering::SeqCst);
+        controlled.then(|| self.visits.load(Ordering::SeqCst))
+    }
+
     /// On the input path: one atomic store.
     pub(crate) fn input_seen(&self) {
         self.last_input
@@ -113,13 +140,10 @@ impl Link {
         }
     }
 
-    /// Ask the router for a switch. Control comes home at once if the peer controls this
-    /// machine; that half works without a router too.
+    /// Ask the router for a switch. Nothing happens if the cursor is there already.
     pub fn request(&self, switch: Switch) {
-        if switch == Switch::ToLocal && self.controlled.load(Ordering::SeqCst) {
-            self.hand_back.store(true, Ordering::SeqCst);
-        }
         self.switch.store(switch as u8, Ordering::SeqCst);
+        self.waker.wake();
     }
 
     /// The switch asked for since the last call.
@@ -127,13 +151,39 @@ impl Link {
         Switch::from_u8(self.switch.swap(0, Ordering::SeqCst))
     }
 
-    /// For the platform's power notifications. Only counts, so it never blocks.
+    /// For the platform's power notifications. Never blocks.
     pub fn power(&self, event: PowerEvent) {
-        let count = match event {
-            PowerEvent::Suspend => &self.suspends,
-            PowerEvent::Resume => &self.resumes,
-        };
-        count.fetch_add(1, Ordering::SeqCst);
+        match event {
+            PowerEvent::Suspend => {
+                self.suspends.fetch_add(1, Ordering::SeqCst);
+            }
+            PowerEvent::Resume => {
+                self.resumes.fetch_add(1, Ordering::SeqCst);
+            }
+            PowerEvent::ScreenLocked => self.screen_locked.store(true, Ordering::SeqCst),
+            PowerEvent::ScreenUnlocked => self.screen_locked.store(false, Ordering::SeqCst),
+        }
+        self.waker.wake();
+    }
+}
+
+/// Ends the wait of another thread. Waking twice counts once; it never blocks.
+#[derive(Debug, Clone)]
+pub struct Waker {
+    tx: Sender<()>,
+    pub(crate) rx: Receiver<()>,
+}
+
+impl Default for Waker {
+    fn default() -> Self {
+        let (tx, rx) = bounded(1);
+        Self { tx, rx }
+    }
+}
+
+impl Waker {
+    pub fn wake(&self) {
+        let _ = self.tx.try_send(());
     }
 }
 

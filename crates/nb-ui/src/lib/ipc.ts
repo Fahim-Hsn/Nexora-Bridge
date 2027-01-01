@@ -102,6 +102,7 @@ export type DiagFix =
   | "open_accessibility_settings"
   | "open_input_monitoring_settings"
   | "open_firewall_settings"
+  | "open_network_settings"
   | "restart_daemon";
 
 export type DiagEvent =

@@ -14,7 +14,7 @@ use nb_core::receiver::{serve, Receiver, POLL};
 use nb_core::router::Router;
 use nb_core::{sender, Link};
 use nb_net::{Allow, Identity, QuicReceiver, QuicSender, Trust};
-use nb_platform::{Button, RawEvent};
+use nb_platform::{Button, PowerEvent, RawEvent};
 
 #[test]
 fn switch_click_and_lose_the_peer() {
@@ -179,49 +179,71 @@ fn both_machines_can_control_each_other() {
         let pc = start(Side::Left, addrs[1]);
         let mac = start(Side::Right, addrs[0]);
 
-        wait_for("PC controls the Mac", || {
-            pc.push(0, -1);
-            pc.fake.is_grabbed()
-        });
-        wait_for("enter", || mac.fake.has("abs 998 500"));
-        // The Mac's own mouse cannot take control now, or both would be grabbed. It ends the
-        // visit, and pushing on switches.
-        wait_for("the Mac's own mouse takes over", || {
-            mac.push(999, 20);
-            assert!(!(mac.fake.is_grabbed() && pc.fake.is_grabbed()));
+        // Whose mouse moves first has the cursor, and the other one hides its own.
+        wait_for("the Mac to follow the PC's mouse", || {
+            pc.push(500, 1);
             mac.fake.is_grabbed()
         });
         assert!(!pc.fake.is_grabbed());
-        wait_for("back to the Mac again", || {
+        assert!(!pc.fake.has("abs 1 500"), "the cursor stays where it is");
+        // Each knows where the other one connected from, and can dial it there.
+        for link in [&pc.link, &mac.link] {
+            let at = *link.peer_at.lock().unwrap();
+            assert_eq!(at.map(|(ip, _)| ip), Some(addrs[0].ip()));
+        }
+
+        wait_for("PC controls the Mac", || {
+            pc.push(0, -1);
+            pc.fake.is_grabbed() && !mac.fake.is_grabbed()
+        });
+        wait_for("enter", || mac.fake.has("abs 998 500"));
+        // The Mac's own mouse moves the same cursor. Over the edge it goes on on the PC, with
+        // one push, and the PC shows it there without waiting for anything.
+        mac.push(999, 20);
+        let since = Instant::now();
+        wait_for("the Mac to take over", || {
+            mac.fake.is_grabbed() && !pc.fake.is_grabbed()
+        });
+        assert!(since.elapsed() < Duration::from_millis(200));
+        assert!(pc.fake.has("local cursor 1 500"));
+        // Back over the edge: the PC's input follows the cursor to the Mac by itself.
+        wait_for("the PC to follow", || {
             let (dx, dy) = (-20, 0);
             mac.input.send(RawEvent::MouseDelta { dx, dy }).unwrap();
-            !mac.fake.is_grabbed()
-        });
-        wait_for("PC controls the Mac again", || {
-            pc.push(0, -1);
             pc.fake.is_grabbed()
         });
+        assert!(!mac.fake.is_grabbed());
+        assert!(mac.fake.has("local cursor 989 500"));
+        let (dx, dy) = (-3, 7);
+        pc.input.send(RawEvent::MouseDelta { dx, dy }).unwrap();
+        wait_for("the PC's mouse to work there", || mac.fake.has("rel -3 7"));
 
-        wait_for("back to the PC", || {
+        wait_for("the Mac to follow to the PC", || {
             let (dx, dy) = (20, 0);
             pc.input.send(RawEvent::MouseDelta { dx, dy }).unwrap();
-            !pc.fake.is_grabbed()
-        });
-        wait_for("Mac controls the PC", || {
-            mac.push(999, 1);
             mac.fake.is_grabbed()
         });
-        wait_for("enter the PC", || pc.fake.has("abs 1 500"));
+        assert!(!pc.fake.is_grabbed());
         let (hid, down) = (0xE3, true);
         mac.input.send(RawEvent::Key { hid, down }).unwrap();
         wait_for("Cmd arrives as Ctrl", || pc.fake.has("key 0xe0 true"));
-        wait_for("back to the Mac", || {
-            let (dx, dy) = (-20, 0);
-            mac.input.send(RawEvent::MouseDelta { dx, dy }).unwrap();
-            !mac.fake.is_grabbed()
-        });
-        assert!(mac.fake.has("local cursor 989 500"));
+        // The PC's own mouse goes over the edge while that key is down.
+        pc.push(0, -1);
         wait_for("release", || pc.fake.has("key 0xe0 false"));
+        wait_for("PC controls the Mac again", || {
+            pc.fake.is_grabbed() && !mac.fake.is_grabbed()
+        });
+        // A hotkey calls the cursor to the computer where it is pressed.
+        for hid in [0xE0, 0xE2, 0x29] {
+            pc.input.send(RawEvent::Key { hid, down }).unwrap();
+        }
+        wait_for("the hotkey", || {
+            !pc.fake.is_grabbed() && mac.fake.is_grabbed()
+        });
+        for hid in [0xE0, 0xE2, 0x29] {
+            let down = false;
+            pc.input.send(RawEvent::Key { hid, down }).unwrap();
+        }
 
         // The user puts the Mac above the PC, half an edge to the right, on the PC only.
         let above = pc.link.layout.get().changed_to(Side::Top, 500);
@@ -258,7 +280,7 @@ fn both_machines_can_control_each_other() {
 }
 
 #[test]
-fn sleep_and_a_lost_permission_give_control_back() {
+fn sleep_a_lost_permission_and_a_new_monitor() {
     let fake = Fake::default();
     let (stop_rx, stop_tx) = (AtomicBool::new(false), AtomicBool::new(false));
     let mut server = QuicReceiver::bind(
@@ -313,5 +335,24 @@ fn sleep_and_a_lost_permission_give_control_back() {
             // The sender's loop wakes at least with every heartbeat.
             assert!(since.elapsed() < Duration::from_secs(1), "{what}");
         }
+        switch();
+        link.power(PowerEvent::ScreenLocked);
+        wait_for("the lock screen", || !fake.is_grabbed());
+        link.power(PowerEvent::ScreenUnlocked);
+
+        // A second monitor on the left takes over the edge.
+        fake.second.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1600));
+        let push = |x| {
+            tx.send(RawEvent::MousePos { x, y: 500 }).unwrap();
+            tx.send(RawEvent::MouseDelta { dx: -1, dy: 0 }).unwrap();
+        };
+        push(0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!fake.is_grabbed(), "the second monitor is there");
+        wait_for("switch from the second monitor", || {
+            push(-1000);
+            fake.is_grabbed()
+        });
     });
 }

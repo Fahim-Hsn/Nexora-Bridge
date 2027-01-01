@@ -11,7 +11,7 @@ One keyboard and one mouse for a Windows PC and a Mac on the same network. Move 
   <img src="docs/ui/health-dark.png" width="250" alt="The Health page: a list of checks, one of them failed, with a button to fix it">
 </p>
 
-> **Status:** version 1.0 is in beta. There is no public release yet, and the installers are not signed, so both systems warn about them. The beta is on the branch [`feat/v1.0-release`](https://github.com/Fahim-Hsn/Nexora-Bridge/tree/feat/v1.0-release); `main` still has version 0.6.
+> **Status:** version 1.0 is in beta. There is no public release yet, and the installers are not signed, so both systems warn about them.
 
 **Contents:** [Features](#features) · [Requirements](#requirements) · [Install](#install) · [Use](#use) · [Settings](#settings) · [Security and privacy](#security-and-privacy) · [Troubleshooting](#troubleshooting) · [Limits](#limits) · [Uninstall](#uninstall) · [How it works](#how-it-works) · [Build from source](#build-from-source) · [Documentation](#documentation)
 
@@ -116,7 +116,7 @@ Most settings are in the window. They are kept in `config.toml`, which you can a
 | Windows | `%APPDATA%\NexoraBridge` |
 | macOS | `~/Library/Application Support/NexoraBridge` |
 
-All settings, key names and files are described in [docs/CONFIG.md](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/docs/CONFIG.md).
+All settings, key names and files are described in [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Security and privacy
 
@@ -157,7 +157,7 @@ Still stuck? [Open an issue](https://github.com/Fahim-Hsn/Nexora-Bridge/issues) 
 ## Uninstall
 
 - **Windows:** **Settings → Apps → Nexora Bridge**. This also removes the autostart and the firewall rule.
-- **macOS:** press **Stop** first, then follow [packaging/macos/README.md](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/packaging/macos/README.md#removing-it).
+- **macOS:** press **Stop** first, then follow [packaging/macos/README.md](packaging/macos/README.md#removing-it).
 
 ## How it works
 
@@ -189,7 +189,7 @@ Each computer has both halves, so either one can take control. Mouse movement go
 You need the stable [Rust](https://rustup.rs) toolchain. The window also needs [Node.js](https://nodejs.org) 22 and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) of your system.
 
 ```sh
-git clone -b feat/v1.0-release https://github.com/Fahim-Hsn/Nexora-Bridge.git
+git clone https://github.com/Fahim-Hsn/Nexora-Bridge.git
 cd Nexora-Bridge
 cargo build --release -p nb-core      # the daemon: target/release/nexora-bridge-daemon
 ```
@@ -211,18 +211,18 @@ npm run check
 npm run build
 ```
 
-**Installers.** On a Mac run `packaging/macos/build-app.sh`, which makes the app and the `.dmg`. For Windows follow the steps of the `windows` job in [release.yml](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/.github/workflows/release.yml). A tag such as `v1.0.0` builds all installers and makes a draft release.
+**Installers.** On a Mac run `packaging/macos/build-app.sh`, which makes the app and the `.dmg`. For Windows follow the steps of the `windows` job in [release.yml](.github/workflows/release.yml). A tag such as `v1.0.0` builds all installers and makes a draft release.
 
 ## Documentation
 
 | | |
 | --- | --- |
-| [CONFIG.md](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/docs/CONFIG.md) | All settings, files and logs |
-| [BETA.md](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/docs/BETA.md) | Guide for beta testers |
-| [ARCHITECTURE.md](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/docs/ARCHITECTURE.md) | The design |
-| [DECISIONS.md](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/docs/DECISIONS.md) | Where the program differs from the design, and why |
-| [IPC.md](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/docs/IPC.md) | How the window talks to the daemon |
-| [packaging/macos](https://github.com/Fahim-Hsn/Nexora-Bridge/blob/feat/v1.0-release/packaging/macos/README.md) | The Mac app, its permissions, signing |
+| [CONFIG.md](docs/CONFIG.md) | All settings, files and logs |
+| [BETA.md](docs/BETA.md) | Guide for beta testers |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | The design |
+| [DECISIONS.md](docs/DECISIONS.md) | Where the program differs from the design, and why |
+| [IPC.md](docs/IPC.md) | How the window talks to the daemon |
+| [packaging/macos](packaging/macos/README.md) | The Mac app, its permissions, signing |
 
 ## License
 

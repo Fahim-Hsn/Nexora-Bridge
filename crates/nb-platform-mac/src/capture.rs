@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use core_foundation::base::TCFType;
 use core_foundation::runloop::{kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoop};
+use core_foundation_sys::mach_port::CFMachPortInvalidate;
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
@@ -36,6 +37,7 @@ extern "C" {
     fn CGEventGetFlags(event: core_graphics::sys::CGEventRef) -> u64;
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
     fn CGEventTapIsEnabled(tap: core_foundation::mach_port::CFMachPortRef) -> bool;
+    fn CGEventTapEnable(tap: core_foundation::mach_port::CFMachPortRef, enable: bool);
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
 }
 
@@ -217,16 +219,44 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
     while !state.shared.stop.load(Ordering::SeqCst) {
         // SAFETY: reads a constant of CoreFoundation.
         CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, wait, false);
-        if state.disabled.take() {
-            tap.enable();
-            tracing::warn!("macOS had disabled the event tap; enabled it again");
-        }
+        let said_off = state.disabled.take();
         // macOS does not always say so, for example around sleep. Checked at least once
         // a second (`IDLE`); a cheap call that only reads the tap's state.
         // SAFETY: the port belongs to `tap`, which lives until the end of this function.
-        if !unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) } {
-            tap.enable();
-            tracing::warn!("the event tap was off without notice; enabled it again");
+        let off = !unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) };
+        let tap_off = said_off || off;
+        // Asking takes a few milliseconds (a child process), too long for every turn of this
+        // thread, which all input waits for. A lost permission while the tap is on
+        // is noticed by the daemon, which then ends; here it is asked before the tap is
+        // switched on again, so a tap is never switched on without it.
+        let trusted = !tap_off || crate::accessibility_granted();
+        match next_step(tap_off, trusted) {
+            Step::Go => {}
+            Step::Enable => {
+                tap.enable();
+                if said_off {
+                    tracing::warn!("macOS had disabled the event tap; enabled it again");
+                } else {
+                    tracing::warn!("the event tap was off without notice; enabled it again");
+                }
+            }
+            Step::Leave => {
+                // An active tap of a process that macOS no longer trusts can hold up the
+                // input of the whole system. Let go of everything and leave; the daemon
+                // notices the lost permission and waits for it.
+                tracing::warn!("the Accessibility permission is gone; the event tap is removed");
+                let port = tap.mach_port().as_concrete_TypeRef();
+                // SAFETY: the port belongs to `tap`, which is still alive.
+                unsafe { CGEventTapEnable(port, false) };
+                // SAFETY: reads a constant of CoreFoundation.
+                CFRunLoop::get_current().remove_source(&source, unsafe { kCFRunLoopCommonModes });
+                // SAFETY: as above; an invalid port only stops delivering, and `tap` is
+                // dropped right after.
+                unsafe { CFMachPortInvalidate(port) };
+                // Last: showing the cursor posts an event, which must not wait on the tap.
+                state.shared.set_grab(false);
+                return;
+            }
         }
         wait = if state.outbox.borrow_mut().flush() == Sent::Waiting {
             RETRY
@@ -235,6 +265,25 @@ fn run(tx: Sender<RawEvent>, shared: Arc<Shared>, ready: &Sender<Result<CFRunLoo
         };
     }
     state.shared.set_grab(false);
+}
+
+/// What the capture thread does after a turn of its run loop.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Carry on.
+    Go,
+    /// The tap is off: switch it on again.
+    Enable,
+    /// macOS no longer trusts this process: remove the tap and stop capturing.
+    Leave,
+}
+
+fn next_step(tap_off: bool, trusted: bool) -> Step {
+    match (trusted, tap_off) {
+        (false, _) => Step::Leave,
+        (true, true) => Step::Enable,
+        (true, false) => Step::Go,
+    }
 }
 
 const WANTED: [CGEventType; 14] = [
@@ -625,6 +674,26 @@ mod tests {
         r.rx = crossbeam_channel::never();
         r.feed(&moved(1, 0));
         assert!(!r.state.shared.grab.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_tap_is_never_switched_on_without_trust() {
+        assert_eq!(next_step(true, false), Step::Leave);
+        assert_eq!(next_step(false, false), Step::Leave);
+        assert_eq!(next_step(true, true), Step::Enable);
+        assert_eq!(next_step(false, true), Step::Go);
+    }
+
+    #[test]
+    fn asking_for_the_trust_takes_a_request_each_time() {
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = crate::accessibility_granted();
+        }
+        let each = start.elapsed() / 10;
+        eprintln!("asking for the trust takes {each:?}");
+        // Too slow for the capture thread's every turn, fine where it is used.
+        assert!(each < Duration::from_millis(100));
     }
 
     #[test]

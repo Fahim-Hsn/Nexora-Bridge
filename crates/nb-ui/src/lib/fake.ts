@@ -59,7 +59,7 @@ export function fakeTransport(): Transport {
     const inState: Direction["state"] = s === "active" || s === "connected" ? "connected" : outState;
     return {
       ipc_version: 1,
-      version: "0.6.0",
+      version: "1.0.0",
       device: ME,
       mode: peer ? "link" : "idle",
       peer,
@@ -68,7 +68,7 @@ export function fakeTransport(): Transport {
       incoming: peer ? dir(inState, false) : null,
       controlled: false,
       clipboard: { enabled: config.clipboard_mb > 0, limit_mb: config.clipboard_mb },
-      input: { capture: true, last_event_ms: 12, permission: "granted" },
+      input: { capture: true, last_event_ms: 12, permission: params.has("permission") ? "missing" : "granted" },
     };
   };
 
@@ -111,8 +111,12 @@ export function fakeTransport(): Transport {
   const layout = (): Layout => ({
     peer_side: peerSide,
     shift,
-    local: [{ x: 0, y: 0, w: 1512, h: 982, scale: 2, primary: true }],
-    // The real daemon does not know it yet either.
+    local: [
+      { x: 0, y: 0, w: 1512, h: 982, scale: 2, primary: true },
+      // `?screens`: a second, lower and smaller monitor on the right.
+      ...(params.has("screens") ? [{ x: 1512, y: 300, w: 1280, h: 800, scale: 1, primary: false }] : []),
+    ],
+    // The real daemon does not know it either.
     peer: [],
   });
 
@@ -187,7 +191,7 @@ export function fakeTransport(): Transport {
         (k) => JSON.stringify((p as any)[k]) !== JSON.stringify((config as any)[k]),
       );
       config = { ...config, ...p };
-      return { ok: true, restart_needed: changed };
+      return { ok: true, restart_needed: changed.filter((k) => k === "port") };
     },
     "diag.run": () => {
       diag();

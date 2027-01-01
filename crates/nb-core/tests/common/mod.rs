@@ -26,6 +26,8 @@ pub struct Fake {
     pub grabbed: Arc<AtomicBool>,
     /// Cursor of the controlled machine.
     pub pos: Arc<Mutex<(i32, i32)>>,
+    /// A second display on the left is plugged in.
+    pub second: Arc<AtomicBool>,
 }
 
 impl Fake {
@@ -69,7 +71,12 @@ impl InputInjector for Fake {
 
 impl ScreenInfo for Fake {
     fn displays(&self) -> Vec<Display> {
-        vec![SCREEN]
+        let mut displays = vec![SCREEN];
+        if self.second.load(Ordering::SeqCst) {
+            let x = -(SCREEN.w as i32);
+            displays.push(Display { x, ..SCREEN });
+        }
+        displays
     }
     fn cursor_pos(&self) -> (i32, i32) {
         (0, 0)

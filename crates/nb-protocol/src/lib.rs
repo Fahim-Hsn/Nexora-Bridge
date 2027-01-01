@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version, checked in the first handshake.
-pub const PROTO_VERSION: u16 = 2;
+pub const PROTO_VERSION: u16 = 3;
 
 /// Mouse buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +119,14 @@ pub enum Msg {
         side: Side,
         shift: i16,
         rev: u32,
+    },
+
+    // ---- Control stream, since version 3 ----
+    /// The cursor is on the sender's screen: the peer may hide its own and [`Msg::Join`].
+    Here,
+    /// Like `Enter`, but the cursor is there already and stays where it is.
+    Join {
+        seq: u32,
     },
 }
 

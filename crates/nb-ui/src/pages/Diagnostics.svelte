@@ -19,6 +19,7 @@
     open_accessibility_settings: "Open Accessibility settings",
     open_input_monitoring_settings: "Open Input Monitoring settings",
     open_firewall_settings: "Open firewall settings",
+    open_network_settings: "Open network settings",
     restart_daemon: "Restart the daemon",
   };
 

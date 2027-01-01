@@ -12,7 +12,7 @@
   <p class="muted">One keyboard and mouse for a Windows PC and a Mac, over your own network.</p>
 
   <dl class="card">
-    <div><dt class="label">Window</dt><dd class="mono">0.6.0</dd></div>
+    <div><dt class="label">Window</dt><dd class="mono">1.0.0</dd></div>
     <div><dt class="label">Daemon</dt><dd class="mono">{live.status?.version ?? "not running"}</dd></div>
     <div><dt class="label">This device</dt><dd class="mono">{live.status?.device.id.slice(0, 16) ?? "—"}</dd></div>
     <div><dt class="label">Name</dt><dd>{live.status?.device.name ?? "—"}</dd></div>

@@ -3,11 +3,11 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use nb_net::{Incoming, QuicReceiver};
-use nb_platform::{InputInjector, ScreenInfo};
+use nb_platform::{InputInjector, Result, ScreenInfo};
 use nb_protocol::Msg;
 
 use crate::clipboard::Leaving;
@@ -125,9 +125,49 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
     fn set_control(&mut self, control: Option<(u32, Edge)>) {
         self.push = 0;
         self.control = control;
-        self.link.hand_back.store(false, Ordering::SeqCst);
         let controlled = control.is_some();
+        if controlled {
+            self.link.visits.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.link.entry.take();
+        }
         self.link.controlled.store(controlled, Ordering::SeqCst);
+        self.link.waker.wake();
+    }
+
+    /// The peer takes control. `at` is where the cursor comes in, `None` if it is here already.
+    fn enter(
+        &mut self,
+        at: Option<(i32, i32)>,
+        seq: u32,
+        now: Instant,
+    ) -> (Result<()>, Option<Msg>) {
+        self.release_all("control entered");
+        self.strays = None;
+        let Some(edge) = self.edge() else {
+            // Asleep with the lid closed, or all displays off: there is no edge to come back
+            // by, so the peer would be stuck here. It keeps control.
+            self.refuse_control("no screen is on");
+            return (Ok(()), Some(Msg::Leave { seq: 0 }));
+        };
+        self.screen_found();
+        self.screens_checked = Some(now);
+        self.inject_failed = false;
+        let result = match at {
+            Some(at) => {
+                self.session.activate(now, "the peer took control");
+                let (x, y) = edge.point(edge.entered_at(at), ENTER_INSET);
+                self.link.entry.put((x, y));
+                self.injector.mouse_move_abs(x, y)
+            }
+            None => {
+                let reason = "the peer's input follows the cursor to this computer";
+                self.session.activate(now, reason);
+                Ok(())
+            }
+        };
+        self.set_control(Some((seq, edge)));
+        (result, None)
     }
 
     /// Forget what the peer did before.
@@ -154,6 +194,12 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         ) {
             self.link.incoming.count_event();
         }
+        // Not while a key is held: its release has to become the same key as its press.
+        if self.link.remap.is_full() && !self.held.any() {
+            if let Some(remap) = self.link.remap.take() {
+                self.remap = remap;
+            }
+        }
         let result = match *msg {
             Msg::Motion { dx, dy, .. } => {
                 let before = self.injector.cursor_pos();
@@ -177,26 +223,19 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
                 }
             }
             Msg::Enter { x, y, seq, .. } => {
-                self.release_all("control entered");
-                self.strays = None;
-                match self.edge() {
-                    Some(edge) => {
-                        self.screen_found();
-                        self.session.activate(now, "the peer took control");
-                        self.set_control(Some((seq, edge)));
-                        self.screens_checked = Some(now);
-                        self.inject_failed = false;
-                        let (x, y) = edge.point(edge.entered_at((x, y)), ENTER_INSET);
-                        self.injector.mouse_move_abs(x, y)
-                    }
-                    // Asleep with the lid closed, or all displays off: there is no edge to come
-                    // back by, so the peer would be stuck here. It keeps control.
-                    None => {
-                        self.refuse_control("no screen is on");
-                        reply = Some(Msg::Leave { seq: 0 });
-                        Ok(())
-                    }
-                }
+                let (result, refused) = self.enter(Some((x, y)), seq, now);
+                reply = refused;
+                result
+            }
+            Msg::Join { seq } => {
+                let (result, refused) = self.enter(None, seq, now);
+                reply = refused;
+                result
+            }
+            Msg::Here => {
+                self.link.peer_has_cursor.store(true, Ordering::SeqCst);
+                self.link.waker.wake();
+                Ok(())
             }
             Msg::Leave { .. } => {
                 if self.session.is_active() {
@@ -249,25 +288,14 @@ impl<I: InputInjector, S: ScreenInfo> Receiver<I, S> {
         // every movement to the edge, so the cursor may never get there.
         let cursor = edge.aim(before?, delta, self.injector.cursor_pos()?);
         let outward = edge.outward(delta);
-        // A held button means a drag is going on.
-        if outward < 0 || !edge.touches(cursor) || self.held.any_button() {
+        // A held button means a drag is going on. A locked cursor stays on this machine.
+        let locked = self.link.locked.load(Ordering::Relaxed);
+        if outward < 0 || !edge.touches(cursor) || self.held.any_button() || locked {
             self.push = 0;
             return None;
         }
         self.push = self.push.saturating_add(outward);
         (self.push >= PUSH_TO_LEAVE).then(|| leave_by(edge, cursor, seq))
-    }
-
-    /// The `Enter` that hands control back because the user asked for it on this machine. If
-    /// it gets lost, the user asks again.
-    fn hand_back(&mut self) -> Option<Msg> {
-        if !self.link.hand_back.swap(false, Ordering::SeqCst) {
-            return None;
-        }
-        let (seq, edge) = self.control?;
-        tracing::info!("handing control back: this machine's own input asked for it");
-        let cursor = self.injector.cursor_pos().unwrap_or((0, 0));
-        Some(leave_by(edge, cursor, seq))
     }
 
     /// Call regularly. While controlled, looks at the screens at most every `SCREEN_CHECK`:
@@ -402,6 +430,11 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
                 new_session,
             }) => {
                 peer = Some(from);
+                if new_session {
+                    // Before `handle`, which makes the other direction dial.
+                    let mut at = link.peer_at.lock().unwrap_or_else(PoisonError::into_inner);
+                    *at = Some((from.ip(), Instant::now()));
+                }
                 if let Some(reply) = receiver.handle(&msg, new_session, Instant::now()) {
                     let _ = net.reply(from, &reply);
                 }
@@ -424,10 +457,6 @@ pub fn serve<I: InputInjector, S: ScreenInfo>(
                 version_logged = true;
             }
             Err(e) => break Err(e),
-        }
-        // Noticed after at most `POLL`.
-        if let (Some(to), Some(msg)) = (peer, receiver.hand_back()) {
-            let _ = net.reply(to, &msg);
         }
         if let (Some(to), Some(msg)) = (peer, receiver.check_screens(Instant::now())) {
             let _ = net.reply(to, &msg);
@@ -619,19 +648,33 @@ mod tests {
     }
 
     #[test]
-    fn own_input_hands_control_back_once() {
+    fn the_peer_can_join_without_moving_the_cursor() {
         let (mut r, now) = (receiver(), Instant::now());
-        let ask = |r: &Receiver<_, _>| r.link().hand_back.store(true, Ordering::SeqCst);
-        let enter = |x, y, seq| Msg::Enter { x, y, mods: 0, seq };
-        r.injector.1 = Some((700, 899));
-        ask(&r);
-        assert_eq!(r.hand_back(), None, "not controlled");
-        ask(&r);
-        r.handle(&enter(NORM_MAX, 0, 7), false, now);
-        assert_eq!(r.hand_back(), None, "asked before this visit");
-        ask(&r);
-        assert_eq!(r.hand_back(), Some(enter(0, NORM_MAX, 7)));
-        assert_eq!(r.hand_back(), None);
+        r.injector.1 = Some((700, 400));
+        assert_eq!(r.handle(&Msg::Join { seq: 4 }, false, now), None);
+        assert!(r.injector.0.is_empty());
+        assert_eq!(r.link().visit(), Some(1));
+        assert_eq!(r.link().entry.take(), None);
+        // It leaves over the edge like any other visit, unless the cursor is locked.
+        r.injector.1 = Some((1439, 0));
+        let (dx, dy) = (50, 0);
+        let push = Msg::Motion { seq: 1, dx, dy };
+        r.link().locked.store(true, Ordering::Relaxed);
+        assert_eq!(r.handle(&push, false, now), None);
+        r.link().locked.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            r.handle(&push, false, now),
+            Some(Msg::Enter { seq: 4, .. })
+        ));
+        r.handle(&Msg::Leave { seq: 4 }, false, now);
+        r.handle(&Msg::Here, false, now);
+        assert_eq!(r.link().visit(), None);
+        assert!(r.link().peer_has_cursor.load(Ordering::SeqCst));
+        // For the router: where the cursor comes in, and that this is another visit.
+        let (x, y, mods, seq) = (NORM_MAX, 0, 0, 5);
+        r.handle(&Msg::Enter { x, y, mods, seq }, false, now);
+        assert_eq!(r.link().visit(), Some(2));
+        assert_eq!(r.link().entry.take(), Some((1438, 0)));
     }
 
     #[test]
@@ -740,6 +783,35 @@ mod tests {
         assert!(r.inject_failed, "still quiet until the next visit");
         r.handle(&enter, false, now);
         assert!(!r.inject_failed);
+    }
+
+    #[test]
+    fn a_new_remap_waits_until_no_key_is_held() {
+        let (mut r, now) = (receiver(), Instant::now());
+        let link = r.link();
+        let mut key = |down| {
+            let msg = Msg::Key {
+                hid: 0xE0,
+                down,
+                mods: 0,
+            };
+            r.handle(&msg, false, now);
+        };
+        key(true);
+        link.remap
+            .put(crate::config::Config::parse("[remap]").unwrap().remap);
+        key(false);
+        key(true);
+        key(false);
+        assert_eq!(
+            r.injector.0,
+            [
+                Did::Key(0xE3, true),
+                Did::Key(0xE3, false),
+                Did::Key(0xE0, true),
+                Did::Key(0xE0, false),
+            ]
+        );
     }
 
     #[test]

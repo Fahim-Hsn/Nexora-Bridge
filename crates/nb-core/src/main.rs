@@ -7,7 +7,7 @@ mod platform;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use args::Mode;
@@ -17,15 +17,20 @@ use nb_core::layout::Layout;
 use nb_core::pairing::{self, Pairing};
 use nb_core::peers::{self, Peer, Peers};
 use nb_core::receiver::{serve, Receiver, POLL};
+use nb_core::reload::Watch;
 use nb_core::router::Router;
 use nb_core::target::Target;
 use nb_core::{clipboard, ipc, logs, sender, Link};
 use nb_net::{
     Allow, Announcement, Cancel, ClipLink, Discovery, Identity, QuicReceiver, QuicSender, Trust,
 };
-use nb_platform::{InputInjector, ScreenInfo};
+use nb_platform::{InputInjector, PowerEvent, ScreenInfo};
+
+/// An error after this long is worth a report with the last events.
+const STARTUP: Duration = Duration::from_secs(10);
 
 fn main() -> anyhow::Result<()> {
+    platform::answer_if_asked();
     let args = match args::parse(std::env::args().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -37,12 +42,24 @@ fn main() -> anyhow::Result<()> {
 
     let logs = logs::init(nb_core::config::dir().map(|dir| dir.join("logs")))?;
     logs.dump_on_panic();
+    let start = Instant::now();
     let result = run(args);
+    // The capture may notice the loss first and end the daemon with an error of its own.
+    let lost = result.is_err() && !platform::input_allowed();
+    if lost || PERMISSION_LOST.load(Ordering::SeqCst) {
+        tracing::warn!("stopped without the Accessibility permission; the next start waits for it");
+        // Not a success, or launchd would not start the daemon again.
+        anyhow::bail!("the Accessibility permission was taken away");
+    }
     match &result {
         Ok(()) => tracing::info!("stopped"),
         Err(e) => {
             tracing::error!("stopped: {e:#}");
-            logs.dump(&format!("{e:?}"));
+            // A daemon that could not start (port taken, mistake in config.toml) has said
+            // everything in the log; when the window tries again it would fill the folder.
+            if start.elapsed() > STARTUP {
+                logs.dump(&format!("{e:?}"));
+            }
         }
     }
     result
@@ -59,6 +76,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
     if let Some(port) = args.port {
         config.port = port;
     }
+    *settings().lock().unwrap_or_else(|e| e.into_inner()) = config.clone();
 
     if let Some(others) = platform::other_kvm().filter(|o| !o.is_empty()) {
         tracing::warn!(
@@ -98,6 +116,7 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             let _power = watch_power(receiver.link());
             watch_permission(receiver.link());
             keep_layout(receiver.link());
+            watch_config(receiver.link());
             // On loopback anyone on this computer could connect; tools need no clipboard.
             if !dry_run && allow != Allow::Loopback {
                 sync_clipboard(&config, &receiver.link(), None, net.clipboard());
@@ -123,11 +142,28 @@ fn run(args: args::Args) -> anyhow::Result<()> {
             let _power = watch_power(link.clone());
             watch_permission(link.clone());
             keep_layout(link.clone());
+            watch_config(link.clone());
             control(&identity, &target, discovery, config, None, &link, &stop)?
         }
         Mode::CaptureDryRun => dry_run::run(&stop)?,
     }
     Ok(())
+}
+
+/// The settings as they are now. The UI and config.toml change them while the daemon runs.
+fn settings() -> Arc<Mutex<Config>> {
+    static SETTINGS: std::sync::OnceLock<Arc<Mutex<Config>>> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(Arc::default).clone()
+}
+
+/// Without it, edits by hand count after a restart.
+fn watch_config(link: Arc<Link>) {
+    let Some(dir) = nb_core::config::dir() else {
+        return;
+    };
+    if let Err(e) = Watch::new(settings()).start(dir, link) {
+        tracing::warn!("changes in config.toml are not noticed: {e}");
+    }
 }
 
 /// Ends the daemon when set: by Ctrl+C, by the UI, or when one half of it fails.
@@ -140,7 +176,7 @@ type LocalReceiver = Receiver<Box<dyn InputInjector>, platform::Screens>;
 
 /// Both directions. The receiver has its own thread, so that injecting never waits for
 /// capturing.
-fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
+fn link(ip: Option<IpAddr>, mut config: Config, stop: &AtomicBool) -> anyhow::Result<()> {
     let identity = Arc::new(identity()?);
     let (ui, announced) = if ip.is_none_or(|ip| !ip.is_loopback()) && Peers::load()?.is_empty() {
         match idle(&identity, &config, stop) {
@@ -149,6 +185,14 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
         }
     } else {
         (None, None)
+    };
+    let Some((ui, announced)) = wait_for_permission(&identity, &config, stop, ui, announced) else {
+        return Ok(());
+    };
+    // The UI may have changed them during the wait. The port is announced already.
+    config = Config {
+        port: config.port,
+        ..settings().lock().unwrap_or_else(|e| e.into_inner()).clone()
     };
     let target = Target::choose(ip, &Peers::load()?)?;
     let discovery = target
@@ -174,6 +218,7 @@ fn link(ip: Option<IpAddr>, config: Config, stop: &AtomicBool) -> anyhow::Result
     let _power = watch_power(link.clone());
     watch_permission(link.clone());
     keep_layout(link.clone());
+    watch_config(link.clone());
     let clips = net.clipboard();
     std::thread::scope(|s| {
         let served = s.spawn(move || {
@@ -223,6 +268,41 @@ fn idle(
     }
     tracing::info!("paired; starting as --link");
     Some((ui, discovery))
+}
+
+/// How often to look whether the user has granted the permission.
+const PERMISSION_LOOK: Duration = Duration::from_secs(2);
+
+/// On macOS, without Accessibility nothing can be captured or injected. Instead of failing
+/// (launchd would only start the daemon again and again), ask macOS once and wait, with the
+/// UI served so that it can say what is missing; `daemon.stop` still works. `None` if the
+/// daemon was stopped while waiting.
+fn wait_for_permission(
+    identity: &Arc<Identity>,
+    config: &Config,
+    stop: &AtomicBool,
+    ui: Option<UiServer>,
+    announced: Option<Arc<Discovery>>,
+) -> Option<(Option<UiServer>, Option<Arc<Discovery>>)> {
+    if platform::request_input() {
+        return Some((ui, announced));
+    }
+    tracing::warn!(
+        "waiting for the Accessibility permission: allow nexora-bridge-daemon in System \
+         Settings > Privacy & Security > Accessibility"
+    );
+    let announced = announced.or_else(|| announce(identity, config.port));
+    let link = Arc::new(Link::new(layout()));
+    link.permission_lost.store(1, Ordering::SeqCst);
+    let ui = serve_ui(identity, "link", config, link, announced.clone(), ui);
+    while !platform::input_allowed() {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        std::thread::sleep(PERMISSION_LOOK);
+    }
+    tracing::info!("the Accessibility permission is granted; starting");
+    Some((ui, announced))
 }
 
 /// Where the other computer is, from layout.toml.
@@ -349,13 +429,14 @@ fn serve_ui(
             os: std::env::consts::OS.into(),
         },
         mode,
-        config: Mutex::new(config.clone()),
+        config: settings(),
         dir: nb_core::config::dir(),
         peers: Box::new(peers),
         displays: Box::new(|| platform::Screens.displays()),
         discover: Box::new(discover),
         pairing: Some(pairing),
         other_kvm: Box::new(platform::other_kvm),
+        public_network: Box::new(platform::public_network),
         diag: Default::default(),
         stop: stop_flag(),
     };
@@ -380,42 +461,56 @@ fn serve_ui(
 
 /// Without it the heartbeat still notices the sleep, only later.
 fn watch_power(link: Arc<Link>) -> Option<Box<dyn std::any::Any>> {
-    platform::watch_power(Box::new(move |event| link.power(event)))
+    let watch = platform::watch_power(Box::new(move |event| {
+        link.power(event);
+        // The log only queues the line, so the thread that watches is not held up.
+        match event {
+            PowerEvent::ScreenLocked => {
+                tracing::info!("the lock screen is on; this computer keeps its own input")
+            }
+            PowerEvent::ScreenUnlocked => tracing::info!("the lock screen is off"),
+            PowerEvent::Suspend | PowerEvent::Resume => {}
+        }
+    }));
+    watch
+        .inspect(|_| tracing::info!("watching for sleep and wake-up"))
         .inspect_err(|e| tracing::warn!("sleep and wake-up are not noticed: {e}"))
         .ok()
 }
 
-/// How often to ask macOS whether the Accessibility permission is still there.
-const PERMISSION_POLL: Duration = Duration::from_secs(10);
+/// How often to ask macOS whether the Accessibility permission is still there. Each time
+/// costs a child process, about 14 ms of CPU with macOS's part.
+const PERMISSION_POLL: Duration = Duration::from_secs(2);
 
-/// Notice when the permission to capture and inject is taken away while the daemon runs:
-/// the grab would stop working with the cursor still hidden. On a thread of its own, so the
-/// question never waits on the input path. Only macOS can take it away.
+/// How long the daemon may take to stop after it has lost the permission.
+const PERMISSION_STOP: Duration = Duration::from_secs(2);
+
+/// Set when the daemon ends because the permission was taken away.
+static PERMISSION_LOST: AtomicBool = AtomicBool::new(false);
+
+/// End the daemon when the permission to capture and inject is taken away while it runs. An
+/// event tap without the permission can hold up all input of the Mac, and macOS removes it at
+/// the latest with its process. launchd starts the daemon again, which then waits for the
+/// permission (`wait_for_permission`). On a thread of its own, so the question never waits on
+/// the input path. Only macOS can take it away.
 fn watch_permission(link: Arc<Link>) {
     if !cfg!(target_os = "macos") {
         return;
     }
     let watch = move || {
-        let mut allowed = platform::input_allowed();
-        loop {
+        // Asked twice before stopping, so that one wrong answer costs no restart.
+        while platform::input_allowed() || platform::input_allowed() {
             std::thread::sleep(PERMISSION_POLL);
-            let now = platform::input_allowed();
-            if now == allowed {
-                continue;
-            }
-            allowed = now;
-            if now {
-                tracing::info!(
-                    "the Accessibility permission is back; restart the daemon if input does not work"
-                );
-            } else {
-                tracing::warn!(
-                    "the Accessibility permission was taken away: control returns to this \
-                     computer, and input from the other one is ignored by macOS"
-                );
-                link.permission_lost.fetch_add(1, Ordering::SeqCst);
-            }
         }
+        PERMISSION_LOST.store(true, Ordering::SeqCst);
+        // Control returns to this computer.
+        link.permission_lost.fetch_add(1, Ordering::SeqCst);
+        link.waker.wake();
+        stop_flag().store(true, Ordering::Relaxed);
+        tracing::warn!("the Accessibility permission was taken away: stopping");
+        std::thread::sleep(PERMISSION_STOP);
+        // Still here: a thread hangs, perhaps in a call to macOS.
+        std::process::exit(1);
     };
     if let Err(e) = std::thread::Builder::new()
         .name("permission-watch".into())
@@ -435,7 +530,6 @@ fn sync_clipboard(
     let limit = config.clipboard_limit;
     if limit == 0 {
         tracing::info!("the clipboard is not synced: turned off in config.toml");
-        return;
     }
     let started = platform::clipboard()
         .map_err(anyhow::Error::from)
@@ -489,7 +583,7 @@ fn control(
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut capture = platform::capture().context(platform::CAPTURE_HELP)?;
-    let resolve = target.resolver(discovery, config.port);
+    let resolve = target.resolver(discovery, link.peer_at.clone(), config.port);
     let mut net = QuicSender::connect_with(identity, target.trust.clone(), resolve)?;
     if target.peer.is_some() {
         sync_clipboard(&config, link, net.clipboard(), incoming);

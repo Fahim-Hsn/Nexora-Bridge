@@ -18,6 +18,9 @@ const RETURN_INSET: i32 = 10;
 /// After the peer gave control straight back (no screen there, or it restarted), pushing on
 /// against the edge does not try again for this long; it would bounce at every movement.
 const REFUSED_HOLD: Duration = Duration::from_secs(1);
+/// While neither machine controls the other, how often a moving mouse says that the cursor is
+/// here. Once is enough unless something went wrong.
+const CLAIM_AGAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -26,8 +29,6 @@ pub enum Action {
     Grab(bool),
     /// Put the local cursor here.
     MoveCursor(i32, i32),
-    /// Ask the peer, which controls this machine, to take its input back.
-    HandBack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub enum ReturnReason {
     Shutdown,
     /// This computer goes to sleep.
     Suspend,
+    /// The user has to be able to unlock this computer with its own mouse and keyboard.
+    ScreenLocked,
     /// The OS took away the permission to capture input, so the grab may no longer work.
     PermissionLost,
     /// The user asked for it in the UI.
@@ -56,8 +59,18 @@ pub struct Router {
     hotkeys: Vec<Hotkey>,
     remote: bool,
     peer_alive: bool,
-    /// The peer controls this machine.
-    controlled: bool,
+    /// The visit during which the peer controls this machine.
+    visit: Option<u32>,
+    /// This machine took control in the middle of this visit; it does not count any more, but
+    /// the peer has not heard that yet.
+    ended_visit: Option<u32>,
+    /// The cursor is on the peer's screen: control it as soon as possible.
+    join: bool,
+    /// This session of control started with a [`Msg::Join`].
+    joined: bool,
+    /// When a movement may say again that the cursor is here.
+    next_claim: Option<Instant>,
+
     cursor: Option<(i32, i32)>,
     held: Held,
     /// Keys that are down.
@@ -76,6 +89,8 @@ pub struct Router {
     hold_until: Option<Instant>,
     /// The user locked the cursor to this machine; the return hotkeys still work.
     locked: bool,
+    /// The lock screen is shown here.
+    screen_locked: bool,
 }
 
 impl Router {
@@ -85,7 +100,12 @@ impl Router {
             hotkeys,
             remote: false,
             peer_alive: false,
-            controlled: false,
+            visit: None,
+            ended_visit: None,
+            join: false,
+            joined: false,
+            next_claim: None,
+
             cursor: None,
             held: Held::default(),
             keys: KeySet::default(),
@@ -97,6 +117,7 @@ impl Router {
             returned: None,
             hold_until: None,
             locked: false,
+            screen_locked: false,
         }
     }
 
@@ -105,23 +126,32 @@ impl Router {
         self.edge = edge;
     }
 
+    /// They count from the next key press on.
+    pub fn set_hotkeys(&mut self, hotkeys: Vec<Hotkey>) {
+        self.hotkeys = hotkeys;
+    }
+
     /// While locked, the cursor does not cross the edge.
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
     }
 
+    /// While the lock screen is shown, this machine's input stays here: it does not follow the
+    /// cursor to the peer.
+    pub fn set_screen_locked(&mut self, locked: bool, out: Out) {
+        if locked && !self.screen_locked {
+            self.return_home(ReturnReason::ScreenLocked, out);
+        }
+        self.screen_locked = locked;
+    }
+
     /// Hand control to the peer without crossing the edge, as the UI asks. The cursor enters
-    /// in the middle of the edge if this machine's cursor is not known. Ends a visit of the peer
-    /// instead if it controls this machine, as pushing against the edge does.
+    /// in the middle of the edge if this machine's cursor is not known.
     pub fn switch_to_peer(&mut self, out: Out) {
         let Some(edge) = self.edge else {
             return;
         };
         if self.remote || !self.peer_alive || self.held.any_button() {
-            return;
-        }
-        if self.controlled {
-            out(Action::HandBack);
             return;
         }
         let pos = self.cursor.map_or(edge.middle(), |c| edge.to_peer(c));
@@ -131,6 +161,36 @@ impl Router {
     /// Is the peer being controlled right now?
     pub fn is_remote(&self) -> bool {
         self.remote
+    }
+
+    /// Did that start without this machine's cursor going over?
+    pub fn is_joined(&self) -> bool {
+        self.remote && self.joined
+    }
+
+    /// The peer says that the cursor is on its screen. There is one cursor for both machines,
+    /// so this machine's mouse and keyboard should work there too.
+    pub fn peer_has_cursor(&mut self) {
+        self.join = true;
+    }
+
+    /// Call regularly: does what [`Self::peer_has_cursor`] asked for. Waits for the end of a
+    /// drag.
+    pub fn try_join(&mut self, out: Out) {
+        if !self.join || self.held.any_button() {
+            return;
+        }
+        self.join = false;
+        if self.remote || self.visit.is_some() || !self.peer_alive {
+            return;
+        }
+        if self.locked || self.screen_locked {
+            return;
+        }
+        self.start(true);
+        out(Action::Grab(true));
+        let seq = self.switch_seq;
+        out(Action::Send(Msg::Join { seq }));
     }
 
     /// Why control came back the last time, for the log.
@@ -147,13 +207,22 @@ impl Router {
         }
     }
 
-    /// While the peer controls this machine, control cannot go the other way. Trying to do so
-    /// ends the visit, see [`Action::HandBack`]; the next push then switches.
-    pub fn set_controlled(&mut self, controlled: bool, out: Out) {
-        self.controlled = controlled;
-        if controlled {
-            self.return_home(ReturnReason::PeerTookControl, out);
+    /// Which visit of the peer is going on, if any. It never controls this machine while this
+    /// one controls it: the newer one wins. `entry` is where the cursor came in; `None` if it
+    /// was here already.
+    pub fn set_controlled(&mut self, visit: Option<u32>, entry: Option<(i32, i32)>, out: Out) {
+        if visit.is_none() {
+            self.ended_visit = None;
         }
+        self.visit = visit.filter(|v| Some(*v) != self.ended_visit);
+        if self.visit.is_none() || !self.remote {
+            return;
+        }
+        // The end of the grab shows the cursor, and it has to be at the right place then.
+        if let Some((x, y)) = entry {
+            out(Action::MoveCursor(x, y));
+        }
+        self.return_home(ReturnReason::PeerTookControl, out);
     }
 
     pub fn event(&mut self, event: RawEvent, now: Instant, out: Out) {
@@ -164,7 +233,10 @@ impl Router {
                 self.pending.1 = self.pending.1.saturating_add(dy);
                 self.tick(now, out);
             }
-            RawEvent::MouseDelta { dx, dy } => self.maybe_switch((dx, dy), now, out),
+            RawEvent::MouseDelta { dx, dy } => {
+                self.maybe_switch((dx, dy), now, out);
+                self.claim(now, out);
+            }
             RawEvent::Button { btn, down } => {
                 self.held.set_button(btn, down);
                 if self.remote {
@@ -223,6 +295,7 @@ impl Router {
             return;
         }
         self.remote = false;
+        self.ended_visit = None;
         self.pending = (0, 0);
         self.sent = KeySet::default(); // `ReleaseAll` takes care of them.
                                        // Wait for a fresh position, or the old one at the edge would switch right back.
@@ -233,6 +306,13 @@ impl Router {
         out(Action::Send(Msg::Leave {
             seq: self.switch_seq,
         }));
+        // The user brought the cursor here; the peer's input follows it.
+        if matches!(
+            reason,
+            ReturnReason::PeerEdge | ReturnReason::PanicHotkey | ReturnReason::Requested
+        ) {
+            out(Action::Send(Msg::Here));
+        }
         self.returned = Some(reason);
     }
 
@@ -260,20 +340,38 @@ impl Router {
         {
             return;
         }
-        if self.controlled {
-            out(Action::HandBack);
+        self.enter(edge, edge.to_peer(cursor), out);
+    }
+
+    /// Neither machine controls the other, for example after connecting: the cursor is on the
+    /// one whose mouse moves.
+    fn claim(&mut self, now: Instant, out: Out) {
+        if self.remote
+            || self.visit.is_some()
+            || !self.peer_alive
+            || self.next_claim.is_some_and(|t| now < t)
+        {
             return;
         }
-        self.enter(edge, edge.to_peer(cursor), out);
+        self.next_claim = Some(now + CLAIM_AGAIN);
+        self.join = false;
+        out(Action::Send(Msg::Here));
+    }
+
+    fn start(&mut self, joined: bool) {
+        self.remote = true;
+        self.joined = joined;
+        self.join = false;
+        self.ended_visit = self.visit.take();
+        self.pending = (0, 0);
+        self.last_motion = None;
+        self.switch_seq += 1;
     }
 
     /// Control goes to the peer, entering at a position on its edge.
     fn enter(&mut self, edge: Edge, pos: i32, out: Out) {
         let (x, y) = edge.enter_at(pos);
-        self.remote = true;
-        self.pending = (0, 0);
-        self.last_motion = None;
-        self.switch_seq += 1;
+        self.start(false);
         out(Action::Grab(true));
         out(Action::Send(Msg::Enter {
             x,
@@ -288,13 +386,11 @@ impl Router {
             self.keys.insert(hid)
         } else {
             self.keys.remove(hid);
+
             false
         };
         let is_held = |k| self.keys.contains(k);
         if down && self.hotkeys.iter().any(|h| h.is_completed_by(hid, is_held)) {
-            if self.controlled {
-                out(Action::HandBack);
-            }
             self.return_home(ReturnReason::PanicHotkey, out);
             return;
         }
@@ -355,10 +451,10 @@ mod tests {
             let edge = Edge::of(&[display(0, 0, 1920, 1080)], Side::Left);
             let mut router = Router::new(edge, Config::default().return_hotkeys);
             router.set_peer_alive(true, &mut |_| {});
-            Self {
-                router,
-                now: Instant::now(),
-            }
+            let now = Instant::now();
+            // Most tests are not about this.
+            router.next_claim = Some(now + 10 * REFUSED_HOLD);
+            Self { router, now }
         }
 
         fn remote() -> Self {
@@ -394,6 +490,11 @@ mod tests {
             Action::Send(Msg::ReleaseAll),
             Action::Send(Msg::Leave { seq: 1 }),
         ]
+    }
+
+    /// The same when the user brought the cursor back.
+    fn brought_home() -> Vec<Action> {
+        [home_actions(), vec![Action::Send(Msg::Here)]].concat()
     }
 
     #[test]
@@ -457,7 +558,7 @@ mod tests {
         r.router.set_locked(true);
         r.key(HID_LEFT_CTRL, true);
         r.key(0xE2, true);
-        assert_eq!(r.key(HID_HOME, true), home_actions());
+        assert_eq!(r.key(HID_HOME, true), brought_home());
     }
 
     #[test]
@@ -478,17 +579,18 @@ mod tests {
         assert_eq!(actions, [], "already there");
         r.router
             .return_home(ReturnReason::Requested, &mut |a| actions.push(a));
-        assert_eq!(actions, home_actions());
+        assert_eq!(actions, brought_home());
         assert_eq!(r.router.last_return(), Some(ReturnReason::Requested));
 
-        // While the peer controls this machine, asking ends that visit instead.
+        // Also while the peer's input works here.
         actions.clear();
-        r.router.set_controlled(true, &mut |_| {});
+        r.router.set_controlled(Some(1), None, &mut |_| {});
         r.router.switch_to_peer(&mut |a| actions.push(a));
-        assert_eq!(actions, [Action::HandBack]);
+        assert_eq!(actions[0], Action::Grab(true));
+        r.router.return_home(ReturnReason::Requested, &mut |_| {});
         // And never to a peer that does not answer.
         actions.clear();
-        r.router.set_controlled(false, &mut |_| {});
+        r.router.set_controlled(None, None, &mut |_| {});
         r.router.set_peer_alive(false, &mut |_| {});
         r.router.switch_to_peer(&mut |a| actions.push(a));
         assert_eq!(actions, []);
@@ -575,7 +677,7 @@ mod tests {
             let mut r = Rig::remote();
             r.key(ctrl, true);
             r.key(alt, true);
-            assert_eq!(r.key(key, true), home_actions());
+            assert_eq!(r.key(key, true), brought_home());
             assert_eq!(r.key(key, true), []);
             // The remembered edge position is stale, so this must not switch.
             assert_eq!(r.delta(-5, 0), []);
@@ -586,12 +688,12 @@ mod tests {
     fn the_return_hotkey_can_be_changed() {
         let mut r = Rig::remote();
         let config = Config::parse("return_hotkeys = [\"Ctrl+F12\"]").unwrap();
-        r.router.hotkeys = config.return_hotkeys;
+        r.router.set_hotkeys(config.return_hotkeys);
         r.key(HID_LEFT_CTRL, true);
         r.key(0xE2, true);
         r.key(HID_HOME, true);
         assert!(r.router.is_remote());
-        assert_eq!(r.key(0x45, true), home_actions());
+        assert_eq!(r.key(0x45, true), brought_home());
     }
 
     #[test]
@@ -640,28 +742,104 @@ mod tests {
         assert_eq!(edge(0), [], "from an earlier switch");
         let actions = edge(1);
         assert_eq!(actions[0], Action::MoveCursor(10, 1079));
-        assert_eq!(actions[1..], home_actions());
+        assert_eq!(actions[1..], brought_home());
         assert_eq!(edge(1), [], "already back");
     }
 
     #[test]
-    fn a_controlled_machine_does_not_take_control() {
+    fn the_newer_side_wins() {
         let mut r = Rig::remote();
         let mut v = Vec::new();
-        r.router.set_controlled(true, &mut |a| v.push(a));
-        assert_eq!(v, home_actions());
-        // Its own mouse and keyboard can end the visit.
+        // The peer's cursor comes in: this machine shows it there.
+        r.router
+            .set_controlled(Some(1), Some((3, 4)), &mut |a| v.push(a));
+        assert_eq!(v[0], Action::MoveCursor(3, 4));
+        assert_eq!(v[1..], home_actions());
+        // Its own mouse moves the same cursor, and takes it over the edge at once.
         r.send(RawEvent::MousePos { x: 500, y: 0 });
         assert_eq!(r.delta(-5, 0), []);
         r.send(RawEvent::MousePos { x: 0, y: 0 });
-        assert_eq!(r.delta(-5, 0), [Action::HandBack]);
+        assert_eq!(r.delta(-5, 0)[0], Action::Grab(true));
+        // Until the peer has heard of it, its visit seems to go on.
+        r.router
+            .set_controlled(Some(1), None, &mut |_| unreachable!());
+        assert!(r.router.is_remote());
+        // The next one counts, even if the end of the first was never seen.
+        r.router.set_controlled(Some(2), None, &mut |_| {});
+        assert!(!r.router.is_remote());
+    }
+
+    #[test]
+    fn a_hotkey_brings_the_cursor_to_where_it_is_pressed() {
+        let mut r = Rig::new();
+        r.router.peer_has_cursor();
+        r.router.try_join(&mut |_| {});
+        assert!(r.router.is_joined());
         r.key(HID_LEFT_CTRL, true);
         r.key(0xE2, true);
-        assert_eq!(r.key(HID_ESCAPE, true), [Action::HandBack]);
-        assert!(!r.router.is_remote());
-        r.router.set_controlled(false, &mut |_| unreachable!());
-        r.delta(-5, 0);
-        assert!(r.router.is_remote());
+        assert_eq!(r.key(HID_ESCAPE, true), brought_home());
+        // The peer has joined; the cursor is here already.
+        r.router.set_controlled(Some(1), None, &mut |_| {});
+        assert_eq!(r.key(HID_ESCAPE, true), []);
+    }
+
+    #[test]
+    fn the_input_follows_the_cursor() {
+        let mut r = Rig::new();
+        let join = |r: &mut Rig| {
+            let mut v = Vec::new();
+            r.router.try_join(&mut |a| v.push(a));
+            v
+        };
+        assert_eq!(join(&mut r), [], "nobody asked");
+        // Not in the middle of a drag.
+        let btn = Button::Left;
+        r.send(RawEvent::Button { btn, down: true });
+        r.router.peer_has_cursor();
+        assert_eq!(join(&mut r), []);
+        r.send(RawEvent::Button { btn, down: false });
+        let joined = [Action::Grab(true), Action::Send(Msg::Join { seq: 1 })];
+        assert_eq!(join(&mut r), joined);
+        assert_eq!(r.delta(2, 3), [motion(1, 2, 3)]);
+        // Losing the peer frees it, and nothing joins an absent one.
+        r.router.set_peer_alive(false, &mut |_| {});
+        r.router.peer_has_cursor();
+        assert_eq!(join(&mut r), []);
+        r.router.set_peer_alive(true, &mut |_| {});
+        assert_eq!(join(&mut r), [], "asked for again when it is there");
+        // The user wants this mouse to stay here.
+        r.router.set_locked(true);
+        r.router.peer_has_cursor();
+        assert_eq!(join(&mut r), []);
+    }
+
+    #[test]
+    fn the_lock_screen_gets_the_input_of_its_own_machine() {
+        let mut r = Rig::remote();
+        let mut v = Vec::new();
+        r.router.set_screen_locked(true, &mut |a| v.push(a));
+        assert_eq!(v, home_actions(), "the cursor is not taken along");
+        r.router.peer_has_cursor();
+        r.router.try_join(&mut |_| unreachable!());
+        r.router.set_screen_locked(false, &mut |_| unreachable!());
+        r.router.peer_has_cursor();
+        r.router.try_join(&mut |_| {});
+        assert!(r.router.is_joined());
+    }
+
+    #[test]
+    fn a_moving_mouse_claims_the_cursor_when_nobody_has_it() {
+        let mut r = Rig::new();
+        let here = [Action::Send(Msg::Here)];
+        r.router.next_claim = None;
+        r.send(RawEvent::MousePos { x: 500, y: 0 });
+        assert_eq!(r.delta(1, 0), here);
+        assert_eq!(r.delta(1, 0), []);
+        r.now += CLAIM_AGAIN;
+        assert_eq!(r.delta(1, 0), here, "nobody came");
+        r.now += CLAIM_AGAIN;
+        r.router.set_controlled(Some(1), None, &mut |_| {});
+        assert_eq!(r.delta(1, 0), [], "the peer has joined");
     }
 
     #[test]
