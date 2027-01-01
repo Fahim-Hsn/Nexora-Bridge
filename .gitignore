@@ -2,7 +2,6 @@
 **/*.rs.bk
 .DS_Store
 Thumbs.db
-.vscode/*
-!.vscode/extensions.json
+.vscode/
 .claude/settings.local.json
 *.log

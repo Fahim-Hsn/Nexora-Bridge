@@ -80,7 +80,7 @@ nexora-bridge/
 │   └── nb-ui/            # Tauri v2 app (Rust backend + small web frontend)
 ├── tools/
 │   ├── latency-bench/      # measures the round trip between two machines
-│   └── fake-peer/          # fake client for testing
+│   └── fake-sender/        # fake client for testing
 └── packaging/              # MSI/NSIS, .dmg, signing scripts
 ```
 

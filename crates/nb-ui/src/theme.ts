@@ -1,5 +1,5 @@
-// Design tokens: every color, font, size and motion value of the UI comes from here
-// (AGENT_PLAN.md §2b). Components only use the CSS variables that `applyTheme` sets.
+// Design tokens: every color, font, size and motion value of the UI comes from
+// here. Components only use the CSS variables that `applyTheme` sets.
 
 export type ThemeName = "dark" | "light";
 
@@ -86,7 +86,7 @@ export const motion = {
   ease: "cubic-bezier(0.22, 0.61, 0.36, 1)",
 };
 
-/** The window, as in AGENT_PLAN §2b. */
+/** The size of the window. */
 export const windowSize = { width: 420, height: 640 };
 
 function kebab(name: string): string {

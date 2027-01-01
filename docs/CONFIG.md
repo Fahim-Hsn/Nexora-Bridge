@@ -17,7 +17,7 @@ port = 47200
 # Ctrl, Shift, Alt (Option) or Win (Cmd).
 return_hotkeys = ["Ctrl+Alt+Home", "Ctrl+Alt+Esc"]
 
-# Largest text that the clipboard takes along to the other computer, in MB (at most 1024).
+# Largest text or image that the clipboard takes along to the other computer, in MB (at most 1024).
 # 0 turns the clipboard sync off.
 clipboard_mb = 50
 
@@ -32,7 +32,7 @@ RightCmd = "RightCtrl"
 
 `return_hotkeys` applies to the keyboard of the computer with the file: it returns control to that computer, or ends the visit if that computer is being controlled. `remap` belongs on the computer that is controlled.
 
-The clipboard goes along when control moves to the other computer, in both directions; only text for now. Text that a password manager marks as secret is not sent.
+The clipboard goes along when control moves to the other computer, in both directions: text, or an image if there is no text. What a password manager marks as secret is not sent.
 
 Key names, in upper or lower case:
 

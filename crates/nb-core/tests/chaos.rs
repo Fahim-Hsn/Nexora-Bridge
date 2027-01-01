@@ -23,7 +23,7 @@ use nb_platform::{Button, RawEvent};
 
 const LOSS_PERCENT: u64 = 5;
 const MAX_DELAY_MS: u64 = 25;
-/// From AGENT_PLAN.md: how fast the connection must be back.
+/// How fast the connection must be back (docs/ARCHITECTURE.md, "Target numbers").
 const RECONNECT: Duration = Duration::from_secs(3);
 /// The heartbeat timeout plus the time to notice it.
 const RELEASE: Duration = Duration::from_secs(3);
